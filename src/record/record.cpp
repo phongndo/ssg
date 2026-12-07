@@ -87,7 +87,7 @@ std::expected<Event, std::string> from_recorded(RecordedEvent&& recorded) {
           }
           return Event(std::move(out));
         } else {
-          return Event(std::move(e));
+          return Event(std::forward<decltype(e)>(e));
         }
       },
       std::move(recorded));

@@ -19,6 +19,7 @@
     {
       devShells = forAllSystems (pkgs: {
         default = pkgs.callPackage ./nix/devshell.nix { };
+        ci = pkgs.callPackage ./nix/devshell.nix { full = false; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);

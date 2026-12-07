@@ -1,0 +1,27 @@
+# Bug-finding checks, run by `just tidy` and CI. Left out: style checks, and
+# checks that only misread code here: optional access after a check made
+# through std::exchange or doctest's REQUIRE, explicit (void) discards,
+# getenv and strerror at start-up, and C APIs that pass ints as pointers.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
+  -bugprone-throwing-static-initialization,
+  -bugprone-unchecked-optional-access,
+  -bugprone-unused-return-value,
+  clang-analyzer-*,
+  concurrency-*,
+  -concurrency-mt-unsafe,
+  misc-*,
+  -misc-const-correctness,
+  -misc-include-cleaner,
+  -misc-no-recursion,
+  -misc-non-private-member-variables-in-classes,
+  -misc-use-internal-linkage,
+  performance-*,
+  -performance-enum-size,
+  -performance-no-int-to-ptr,
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*/(src|include)/.*'

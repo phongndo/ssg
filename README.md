@@ -13,8 +13,15 @@ your config. Layouts and layers come next; see [docs/design.md](docs/design.md).
 ```sh
 nix develop                     # or direnv; the shell works on macOS and Linux
 cmake --preset release && cmake --build --preset release
-ctest --preset asan             # after building the asan preset (tsan works the same)
+just test asan                  # build a preset and run its tests (debug, release, asan, tsan)
+just lint                       # formatting, the Lua checked by its language server, shell, workflows
+just tidy                       # clang-tidy, every source at once
+just format                     # format the C++, shell and Nix in place
 ```
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs these same
+tasks, every job at once: lint, clang-tidy, the four presets on macOS, debug
+and asan on Linux, and a minute of each fuzzer.
 
 On Linux, `-DSSG_FUZZ=ON` adds two libFuzzer targets: `ssg_proto_fuzz` for the
 request and reply parsers, and `ssg_reduce_fuzz`, which drives the reducer

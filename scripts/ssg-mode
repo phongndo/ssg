@@ -53,7 +53,7 @@ install_binary() {
   mkdir -p "$(dirname "$bin")"
   tmp=$(mktemp "$bin.XXXXXX")
   cp "$repo/build/release/ssg" "$tmp"
-  chmod 755 "$tmp"  # mktemp makes it 0600
+  chmod 755 "$tmp" # mktemp makes it 0600
   if [ -n "$identity" ]; then
     codesign --force --sign "$identity" --identifier dev.ssg "$tmp"
   else

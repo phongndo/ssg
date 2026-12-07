@@ -20,7 +20,7 @@ std::string temp_socket() {
 TEST_CASE("the server answers requests, including bad ones, and refuses a second daemon") {
   std::string path = temp_socket();
   ipc::Server* server_ptr = nullptr;
-  auto server = ipc::Server::start(path, [&](std::uint64_t client, proto::Request request) {
+  auto server = ipc::Server::start(path, [&](std::uint64_t client, const proto::Request& request) {
     // Answer from another thread, as the daemon does.
     std::string line = proto::reply_line(request.id, Pong{std::string(method_name(request.command))});
     server_ptr->send(client, std::move(line));
@@ -71,7 +71,7 @@ TEST_CASE("an over-long socket path is refused with the limit") {
 TEST_CASE("connections past the limit are turned away and the server keeps answering") {
   std::string path = temp_socket();
   ipc::Server* server_ptr = nullptr;
-  auto server = ipc::Server::start(path, [&](std::uint64_t client, proto::Request request) {
+  auto server = ipc::Server::start(path, [&](std::uint64_t client, const proto::Request& request) {
     server_ptr->send(client, proto::reply_line(request.id, Pong{"x"}));
   });
   REQUIRE(server);

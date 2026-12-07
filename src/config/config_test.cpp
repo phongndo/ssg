@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 
 #include <filesystem>
+#include <format>
 #include <fstream>
 
 using namespace ssg;
@@ -199,13 +200,13 @@ TEST_CASE("config errors are valid UTF-8 whatever bytes the config raises") {
 
 TEST_CASE("nested parameter tables stop at the depth limit without overrunning Lua's stack") {
   std::string deep = "x";
-  for (int i = 0; i < 40; ++i) deep = "{ k = " + deep + " }";
+  for (int i = 0; i < 40; ++i) deep = std::format("{{ k = {} }}", deep);
   auto result = TempConfig("ssg.bind('alt-o', 'summon', { app = " + deep + " })").load();
   REQUIRE_FALSE(result);
   CHECK(result.error().find("nest too deeply") != std::string::npos);
 
   std::string list = "1";
-  for (int i = 0; i < 16; ++i) list = "{ " + list + " }";
+  for (int i = 0; i < 16; ++i) list = std::format("{{ {} }}", list);
   result = TempConfig("ssg.bind('alt-o', 'summon', { app = " + list + " })").load();
   REQUIRE_FALSE(result);  // parsed, then refused as the wrong type
   CHECK(result.error().find("bad parameters") != std::string::npos);

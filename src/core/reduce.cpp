@@ -327,14 +327,14 @@ class Reducer {
     s_.config.error.clear();
     s_.config.bindings = s_.bindings.size();
     fx_.push_back(Log{Log::Level::Info, std::format("loaded {} bindings from {}", s_.bindings.size(), s_.config.path)});
-    if (auto to = next_reload()) reply(*to, Reloaded{s_.bindings.size()});
+    if (auto to = next_reload()) reply(to, Reloaded{s_.bindings.size()});
   }
 
   void operator()(const ConfigFailed& e) {
     // Keep running with the bindings that last loaded.
     s_.config.error = e.error;
     fx_.push_back(Log{Log::Level::Error, std::format("config not loaded: {}", e.error)});
-    if (auto to = next_reload()) reply(*to, Failure{"config", e.error});
+    if (auto to = next_reload()) reply(to, Failure{"config", e.error});  // already logged
   }
 
   void operator()(const DeadlineFired& e) {

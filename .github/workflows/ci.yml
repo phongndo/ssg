@@ -1,0 +1,97 @@
+# Every job runs at once and calls the same `just` task you would run
+# locally, inside the flake's CI shell (.#ci), so CI and your machine use the
+# same tools. ccache keeps rebuilds fast.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+  CCACHE_MAXSIZE: 500M
+  CMAKE_C_COMPILER_LAUNCHER: ccache
+  CMAKE_CXX_COMPILER_LAUNCHER: ccache
+  CMAKE_OBJCXX_COMPILER_LAUNCHER: ccache
+
+jobs:
+  lint:
+    name: lint (format, Lua LSP, shell, workflows)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - run: nix develop .#ci -c just lint
+
+  tidy:
+    name: clang-tidy
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Use the newest Xcode
+        run: sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort -V | tail -1)"
+      - run: nix develop .#ci -c just tidy
+
+  macos:
+    name: macOS (${{ matrix.preset }})
+    runs-on: macos-26
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [debug, release, asan, tsan]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Use the newest Xcode
+        run: sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort -V | tail -1)"
+      - uses: actions/cache@v4
+        with:
+          path: .cache/ccache
+          key: ccache-macos-${{ matrix.preset }}-${{ github.sha }}
+          restore-keys: ccache-macos-${{ matrix.preset }}-
+      - run: nix develop .#ci -c just test ${{ matrix.preset }}
+
+  linux:
+    name: Linux (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [debug, asan]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - uses: actions/cache@v4
+        with:
+          path: .cache/ccache
+          key: ccache-linux-${{ matrix.preset }}-${{ github.sha }}
+          restore-keys: ccache-linux-${{ matrix.preset }}-
+      - run: nix develop .#ci -c just test ${{ matrix.preset }}
+
+  fuzz:
+    name: fuzz (reducer and protocol, 60 s each)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - uses: actions/cache@v4
+        with:
+          path: .cache/ccache
+          key: ccache-fuzz-${{ github.sha }}
+          restore-keys: ccache-fuzz-
+      - run: nix develop .#ci -c just fuzz 60

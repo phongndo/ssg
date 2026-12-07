@@ -347,6 +347,13 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
   cover it.
 - The tests run under AddressSanitizer and UndefinedBehaviorSanitizer (the
   `asan` preset) on macOS and Linux, and under ThreadSanitizer (`tsan`).
+- **CI runs every check at once** (.github/workflows/ci.yml): formatting,
+  lua-language-server over ssg.tile and the example config against the
+  types of the `ssg` API (src/config/lua/meta), shellcheck, actionlint,
+  clang-tidy with its bug-finding checks, the four presets on macOS, debug
+  and asan on Linux, and a minute of each fuzzer. Each job runs a `just`
+  task in the flake's CI shell, so a failure reproduces locally with the
+  same command and the same tools.
 - Replies never echo a client's raw bytes. Error messages quote at most a
   printable ASCII excerpt, ids are re-encoded, and strings are escaped, so every
   reply is valid UTF-8 JSON whatever the request held.

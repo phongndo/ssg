@@ -339,7 +339,7 @@ int l_apps(lua_State* L) {
   lua_createtable(L, static_cast<int>(n), 0);
   for (std::size_t i = 0; i < n; ++i) {
     push_app(L, world->apps[i]);
-    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    lua_rawseti(L, -2, static_cast<lua_Integer>(i) + 1);
   }
   return 1;
 }
@@ -434,7 +434,7 @@ int l_screens(lua_State* L) {
     lua_setfield(L, -2, "visible");
     lua_pushinteger(L, static_cast<lua_Integer>(s.space));
     lua_setfield(L, -2, "space");
-    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    lua_rawseti(L, -2, static_cast<lua_Integer>(i) + 1);
   }
   return 1;
 }

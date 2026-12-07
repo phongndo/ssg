@@ -410,6 +410,7 @@ TEST_CASE("ssg.tile: property: random opens, closes, minimizes, swaps and switch
     WindowId next = 1;
     for (int step = 0; step < 40; ++step) {
       std::vector<WindowId> ids;
+      ids.reserve(sim.world.windows.size());
       for (const auto& w : sim.world.windows) ids.push_back(w.id);
       auto any = [&] { return ids[static_cast<std::size_t>(pick(static_cast<int>(ids.size())))]; };
       int action = ids.empty() ? 0 : pick(9);

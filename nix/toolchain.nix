@@ -1,6 +1,6 @@
-# The C++ toolchain for each platform: compilers, clangd, clang-format,
-# clang-tidy and a debugger, plus the environment that points them at the
-# right headers.
+# The C++ toolchain for each platform: compilers, clangd, clang-format and
+# clang-tidy, plus the environment that points them at the right headers,
+# and, apart, a debugger.
 #
 # macOS uses Xcode's clang and SDK. ssg's platform layer is Objective-C++
 # against AppKit and the current macOS SDK, which nixpkgs' Apple SDK trails.
@@ -49,6 +49,8 @@ let
 
     # lldb is Xcode's /usr/bin/lldb: only Apple's signed debugserver can attach
     # to processes on macOS.
+    debugger = [ ];
+
     shellHook = ''
       if sdk="$(${xcrun} --sdk macosx --show-sdk-path 2>/dev/null)"; then
         export DEVELOPER_DIR="$(/usr/bin/env -u DEVELOPER_DIR /usr/bin/xcode-select -p)"
@@ -87,8 +89,9 @@ let
       '')
       (writeShellScriptBin "clang-format" ''exec "${llvm.clang-tools}/bin/clang-format-unwrapped" "$@"'')
       llvm.clang
-      llvm.lldb
     ];
+
+    debugger = [ llvm.lldb ];
 
     shellHook = ''
       export CC="${llvm.clang}/bin/clang"
