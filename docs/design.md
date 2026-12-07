@@ -65,11 +65,23 @@ socket ─▶ │ IPC server   │ ───────────▶ │     
   than 4 MiB of unread replies. It serves 256 clients at once and turns away
   the rest, and it serves only the user who owns it. At most 1024 `wait.front`
   requests can wait at once; more are refused as `busy`.
-- **Config loads off the main thread, whole or not at all.** A Lua error names
-  the file and line and keeps the bindings that last loaded. Lua code that runs
-  longer than a second is stopped; a blocking call such as `os.execute` is not.
-  `require` loads Lua files only: ssg is built without `dlopen`, so no native
-  code enters the daemon.
+- **Lua runs on its own queue, never on the main thread.** The config's Lua
+  state lives on one serial queue for as long as that config is loaded, so a
+  slow config or key function never delays a key or a reply. A config loads
+  whole or not at all: a Lua error names the file and line and keeps the config
+  that last loaded, functions included. Lua that runs too long (a second for a
+  config, 200 ms for a key's function) is stopped; a blocking call such as
+  `os.execute` is not. `require` loads Lua files only: ssg is built without
+  `dlopen`, so no native code enters the daemon.
+- **Primitives over features.** ssg provides small pieces and Lua composes
+  them. A key binds to a command or to a Lua function; a function reads
+  `ssg.front()` and `ssg.apps()`, a snapshot taken when the key was pressed,
+  and acts with `ssg.summon()`. Marks, for example, are a few lines of Lua in
+  [examples/init.lua](../examples/init.lua), not a feature of the daemon. The
+  core sees a function only as a handle, `LuaFunction{generation, index}`: a
+  bound key emits `CallLua`, and the commands the function issues come back as
+  `ScriptCommand` events, run like a key's. A handle from a replaced config
+  does nothing.
 
 ### Summon
 
@@ -103,7 +115,7 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
   error, so a misspelling never passes silently. Unknown envelope fields are
   ignored, so clients can add their own.
 - **Failures carry a stable code.** A failed command returns error -32000 with
-  `data.code` (`timeout`, `no_mark`, `launch_failed`, `superseded`, …) for
+  `data.code` (`timeout`, `no_previous`, `launch_failed`, `superseded`, …) for
   scripts to branch on.
 - **Requests that wait reply when they finish.** `summon` replies once the app
   is in front, and `wait.front` once a given app is.
@@ -111,7 +123,8 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
 ## Testing
 
 - Unit tests cover chord parsing, the reducer (each summon path, deadlines,
-  supersession, marks, reload), the protocol, the Lua loader and the socket.
+  supersession, reload, Lua bindings), the protocol, the Lua runtime (bound
+  functions, errors, time limits, reloads) and the socket.
 - A property test runs 300 random sequences of launches, quits, activations,
   deadlines and requests. It checks that every request gets exactly one reply,
   the app list has no duplicates, and the front app comes first.
@@ -124,7 +137,7 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
 ## Roadmap
 
 v0.1 replaces the app-switching half of a yabai + skhd setup: summon,
-previous-app, marks, bench and doctor. Next, in order:
+previous-app, keys bound to Lua functions, bench and doctor. Next, in order:
 
 - **Windows.** Use the Accessibility API to bring a specific window forward:
   the app's window on the current Space first, as `focus-app` does today.

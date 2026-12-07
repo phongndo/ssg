@@ -221,17 +221,20 @@ TEST_CASE("focus.previous summons the most recently active other app") {
   CHECK(alone.reply<Failure>().code == "no_previous");
 }
 
-TEST_CASE("marks remember the front app and summon it later") {
+TEST_CASE("a key bound to a Lua function calls it, and its commands run like a key's") {
   Harness h;
-  h.request(MarkSet{"a"});
-  CHECK(h.reply<Marked>().app == kRex);
+  Chord alt_m{0x2E, kAlt};
+  LuaFunction fn{3, 1};
+  h.feed(ConfigLoaded{{{alt_m, fn, "init.lua:4"}}, h.now});
 
-  h.feed(AppActivated{20, h.now});
-  h.request(MarkJump{"a"});
-  CHECK(h.only<Activate>().pid == 10);
+  h.feed(KeyDown{alt_m, true, h.now});
+  CHECK(h.effects.empty());
+  h.feed(KeyDown{alt_m, false, h.now});
+  CHECK(h.only<CallLua>().function == fn);
 
-  h.request(MarkJump{"missing"});
-  CHECK(h.reply<Failure>().code == "no_mark");
+  h.feed(ScriptCommand{Summon{kSlack.bundle_id, ""}, h.now});
+  CHECK(h.only<Activate>().pid == 30);
+  CHECK(h.all<Reply>().empty());  // nobody to answer
 }
 
 TEST_CASE("a bound key runs its command; repeats and unbound keys do nothing") {
@@ -361,9 +364,8 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
         default: {
           std::string id = std::to_string(next_id++);
           requests.insert(id);
-          Command commands[] = {
-              Summon{apps[pick(apps.size())].bundle_id, ""},     FocusPrevious{}, MarkSet{"m"}, MarkJump{"m"},
-              WaitFront{apps[pick(apps.size())].bundle_id, 300}, Ping{},          Reload{}};
+          Command commands[] = {Summon{apps[pick(apps.size())].bundle_id, ""}, FocusPrevious{},
+                                WaitFront{apps[pick(apps.size())].bundle_id, 300}, Ping{}, Reload{}};
           apply(RequestReceived{{1, id}, commands[pick(std::size(commands))], now});
         }
       }

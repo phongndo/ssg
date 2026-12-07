@@ -23,7 +23,7 @@ void print_result(std::string_view method, const std::string& result) {
   }
   if (method == "ping") {
     std::println("ssg {} is running", text(v, "version"));
-  } else if (method == "summon" || method == "focus.previous" || method == "mark.jump") {
+  } else if (method == "summon" || method == "focus.previous") {
     if (text(v, "via") == "none") {
       std::println("{} is already in front", text(v, "app"));
     } else {
@@ -31,8 +31,6 @@ void print_result(std::string_view method, const std::string& result) {
     }
   } else if (method == "wait.front") {
     std::println("{} in front after {:.1f} ms", text(v, "app"), number(v, "latency_ms"));
-  } else if (method == "mark.set") {
-    std::println("marked {} as '{}'", text(v["app"], "bundle_id"), text(v, "name"));
   } else if (method == "reload") {
     std::println("loaded {} bindings", number(v, "bindings"));
   } else if (method == "doctor") {

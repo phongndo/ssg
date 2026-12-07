@@ -12,8 +12,6 @@ std::string_view method_name(const Command& command) {
   struct Names {
     std::string_view operator()(const Summon&) const { return "summon"; }
     std::string_view operator()(const FocusPrevious&) const { return "focus.previous"; }
-    std::string_view operator()(const MarkSet&) const { return "mark.set"; }
-    std::string_view operator()(const MarkJump&) const { return "mark.jump"; }
     std::string_view operator()(const WaitFront&) const { return "wait.front"; }
     std::string_view operator()(const Ping&) const { return "ping"; }
     std::string_view operator()(const QueryState&) const { return "state"; }
@@ -65,8 +63,12 @@ class Reducer {
   void operator()(const KeyDown& e) {
     // A held key repeats; the tap swallows the repeats but they do nothing.
     if (e.repeat) return;
-    if (const Binding* binding = find_binding(s_, e.chord)) {
-      run(binding->command, std::nullopt);
+    const Binding* binding = find_binding(s_, e.chord);
+    if (!binding) return;
+    if (const auto* command = std::get_if<Command>(&binding->action)) {
+      run(*command, std::nullopt);
+    } else {
+      fx_.push_back(CallLua{std::get<LuaFunction>(binding->action)});
     }
   }
 
@@ -116,6 +118,8 @@ class Reducer {
   }
 
   void operator()(const RequestReceived& e) { run(e.command, e.from); }
+
+  void operator()(const ScriptCommand& e) { run(e.command, std::nullopt); }
 
   void operator()(const ConfigLoaded& e) {
     s_.bindings = e.bindings;
@@ -176,25 +180,6 @@ class Reducer {
       return;
     }
     summon(it->app, from);
-  }
-
-  void command(const MarkSet& c, const std::optional<ReplyTo>& from) {
-    const RunningApp* app = s_.front ? find_pid(*s_.front) : nullptr;
-    if (!app) {
-      reply(from, Failure{"no_front_app", "no regular app is in front to mark"});
-      return;
-    }
-    s_.marks[c.name] = app->app;
-    reply(from, Marked{c.name, app->app});
-  }
-
-  void command(const MarkJump& c, const std::optional<ReplyTo>& from) {
-    auto it = s_.marks.find(c.name);
-    if (it == s_.marks.end()) {
-      reply(from, Failure{"no_mark", std::format("no mark named '{}'; set one with mark.set", c.name)});
-      return;
-    }
-    summon(it->second, from);
   }
 
   void command(const WaitFront& c, const std::optional<ReplyTo>& from) {

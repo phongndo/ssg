@@ -1,5 +1,6 @@
 // The daemon: one main thread that owns the state, feeds events to the
-// reducer, and performs the effects it returns.
+// reducer, and performs the effects it returns. The config's Lua lives on its
+// own serial queue, so a slow config or key function never delays a key.
 
 #include "daemon/daemon.hpp"
 
@@ -25,9 +26,11 @@ namespace {
 class Daemon {
  public:
   explicit Daemon(const DaemonOptions& options)
-      : options_(options), config_queue_(dispatch_queue_create("dev.ssg.config", DISPATCH_QUEUE_SERIAL)) {}
+      : options_(options),
+        lua_queue_(dispatch_queue_create("dev.ssg.lua", DISPATCH_QUEUE_SERIAL)),
+        lua_(std::make_unique<config::Runtime>()) {}
 
-  ~Daemon() { dispatch_release(config_queue_); }
+  ~Daemon() { dispatch_release(lua_queue_); }
 
   int run() {
     post_ = [this](Event event) { platform::on_main([this, e = std::move(event)] { dispatch(e); }); };
@@ -77,6 +80,8 @@ class Daemon {
     }
     signal_sources_.clear();
     CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDistributedCenter(), this);
+    // Let Lua finish what it is running, then close it on its own queue.
+    dispatch_sync_f(lua_queue_, this, [](void* self) { static_cast<Daemon*>(self)->lua_.reset(); });
     platform::log(Log::Level::Info, "ssg stopped");
     tap_.reset();
     server_.reset();  // removes the socket
@@ -145,19 +150,40 @@ class Daemon {
     platform::on_main_at(e.at, [this, id = e.id] { dispatch(DeadlineFired{id, platform::now()}); });
   }
 
+  // Runs `job` on the Lua queue, which alone touches lua_.
+  template <class F>
+  void on_lua(F job) {
+    auto* boxed = new F(std::move(job));
+    dispatch_async_f(lua_queue_, boxed, [](void* context) {
+      std::unique_ptr<F> j(static_cast<F*>(context));
+      (*j)();
+    });
+  }
+
+  config::World world() const { return {state_.front, state_.apps}; }
+
   void perform(const LoadConfig& e) {
-    // Off the main thread, so a slow config never delays a key.
-    auto* job = new std::pair<Daemon*, std::string>(this, e.path);
-    dispatch_async_f(config_queue_, job, [](void* context) {
-      std::unique_ptr<std::pair<Daemon*, std::string>> j(static_cast<std::pair<Daemon*, std::string>*>(context));
-      auto loaded = config::load(j->second);
-      Daemon* self = j->first;
-      platform::on_main([self, result = std::move(loaded)] {
+    on_lua([this, path = e.path, w = world()] {
+      auto loaded = lua_->load(path, w);
+      platform::on_main([this, result = std::move(loaded)] {
         if (result) {
-          self->dispatch(ConfigLoaded{*result, platform::now()});
+          dispatch(ConfigLoaded{*result, platform::now()});
         } else {
-          self->dispatch(ConfigFailed{result.error(), platform::now()});
+          dispatch(ConfigFailed{result.error(), platform::now()});
         }
+      });
+    });
+  }
+
+  void perform(const CallLua& e) {
+    on_lua([this, fn = e.function, w = world()] {
+      auto commands = lua_->call(fn, w);
+      platform::on_main([this, result = std::move(commands)] {
+        if (!result) {
+          platform::log(Log::Level::Error, result.error());
+          return;
+        }
+        for (const auto& command : *result) dispatch(ScriptCommand{command, platform::now()});
       });
     });
   }
@@ -170,7 +196,8 @@ class Daemon {
   void perform(const Log& e) { platform::log(e.level, e.message); }
 
   DaemonOptions options_;
-  dispatch_queue_t config_queue_;
+  dispatch_queue_t lua_queue_;
+  std::unique_ptr<config::Runtime> lua_;  // used on lua_queue_ only
   std::vector<dispatch_source_t> signal_sources_;
   platform::Post post_;
   State state_;

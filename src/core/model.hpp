@@ -47,14 +47,6 @@ struct Summon {
 };
 // Bring back the most recently active app other than the front one.
 struct FocusPrevious {};
-// Remember the front app under a name.
-struct MarkSet {
-  std::string name = "default";
-};
-// Summon the app remembered under a name.
-struct MarkJump {
-  std::string name = "default";
-};
 // Reply once an app is in front, or after a timeout. For scripts and bench.
 struct WaitFront {
   std::string app;
@@ -65,14 +57,27 @@ struct QueryState {};
 struct Reload {};
 struct Doctor {};
 
-using Command = std::variant<Summon, FocusPrevious, MarkSet, MarkJump, WaitFront, Ping, QueryState, Reload, Doctor>;
+using Command = std::variant<Summon, FocusPrevious, WaitFront, Ping, QueryState, Reload, Doctor>;
 
 // The method name a command has in IPC and Lua.
 std::string_view method_name(const Command& command);
 
+// A Lua function the config bound to a key. The config's Lua runs outside
+// the core, so the core holds only this handle. `generation` names the config
+// load the function belongs to; after a reload, older handles do nothing.
+struct LuaFunction {
+  std::uint64_t generation = 0;
+  std::uint32_t index = 0;
+
+  friend bool operator==(const LuaFunction&, const LuaFunction&) = default;
+};
+
+// What a key does: run a command, or call a Lua function.
+using Action = std::variant<Command, LuaFunction>;
+
 struct Binding {
   Chord chord;
-  Command command;
+  Action action;
   std::string source;  // "init.lua:12"
 };
 
@@ -134,7 +139,6 @@ struct State {
   // Regular (Dock) apps, most recently active first.
   std::vector<RunningApp> apps;
   std::optional<Pid> front;
-  std::map<std::string, AppRef, std::less<>> marks;
   std::vector<Binding> bindings;
   ConfigStatus config;
   Capabilities caps;
@@ -152,7 +156,7 @@ struct Pong {
   std::string version;
 };
 struct Failure {
-  std::string code;  // stable, for scripts: "timeout", "no_mark", ...
+  std::string code;  // stable, for scripts: "timeout", "no_previous", ...
   std::string message;
 };
 struct Summoned {
@@ -166,10 +170,6 @@ struct Fronted {
   Pid pid = 0;
   double latency_ms = 0;
 };
-struct Marked {
-  std::string name;
-  AppRef app;
-};
 struct Reloaded {
   std::size_t bindings = 0;
 };
@@ -182,7 +182,7 @@ struct DoctorReport {
   std::vector<std::string> findings;  // empty when nothing needs attention
 };
 
-using Response = std::variant<Pong, Failure, Summoned, Fronted, Marked, Reloaded, Snapshot, DoctorReport>;
+using Response = std::variant<Pong, Failure, Summoned, Fronted, Reloaded, Snapshot, DoctorReport>;
 
 // ---------------------------------------------------------------------------
 // Events: facts the platform reports.
@@ -222,6 +222,12 @@ struct RequestReceived {
   Command command;
   Time at{};
 };
+// A command a Lua function issued. It runs like a key's command: no one
+// waits for its reply.
+struct ScriptCommand {
+  Command command;
+  Time at{};
+};
 struct ConfigLoaded {
   std::vector<Binding> bindings;
   Time at{};
@@ -240,7 +246,7 @@ struct CapabilitiesChanged {
 };
 
 using Event = std::variant<Started, KeyDown, AppLaunched, AppTerminated, AppActivated, LaunchFailed, RequestReceived,
-                           ConfigLoaded, ConfigFailed, DeadlineFired, CapabilitiesChanged>;
+                           ScriptCommand, ConfigLoaded, ConfigFailed, DeadlineFired, CapabilitiesChanged>;
 
 // ---------------------------------------------------------------------------
 // Effects: work the platform performs. Results come back as events.
@@ -264,6 +270,11 @@ struct StartDeadline {
 struct LoadConfig {
   std::string path;
 };
+// Call a Lua function bound to a key. Commands it issues come back as
+// ScriptCommand events.
+struct CallLua {
+  LuaFunction function;
+};
 struct Reply {
   ReplyTo to;
   Response response;
@@ -274,6 +285,6 @@ struct Log {
   std::string message;
 };
 
-using Effect = std::variant<Activate, ForceFront, Launch, StartDeadline, LoadConfig, Reply, Log>;
+using Effect = std::variant<Activate, ForceFront, Launch, StartDeadline, LoadConfig, CallLua, Reply, Log>;
 
 }  // namespace ssg

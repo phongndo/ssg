@@ -3,8 +3,9 @@
 A fast, headless, keyboard-driven window manager for macOS, scriptable from Lua,
 the shell and agents. It works with System Integrity Protection on.
 
-v0.1 handles switching apps: summon an app by key, return to the previous
-one, and mark an app to come back to. Tiling and layers come next; see
+v0.1 handles switching apps: summon an app by key and return to the previous
+one. Keys can also run Lua functions, built from small primitives, so features
+such as marks live in your config. Tiling and layers come next; see
 [docs/design.md](docs/design.md).
 
 ## Build
@@ -45,7 +46,6 @@ ssg daemon                      # runs in the foreground; Ctrl-C stops it
 ssg doctor                      # permissions, event tap, config
 ssg summon md.obsidian          # md.obsidian in front in 3.9 ms (via activate)
 ssg focus.previous
-ssg mark.set work && ssg mark.jump work
 ssg state                       # everything ssg knows, as JSON
 ssg reload                      # after editing the config
 ssg bench com.apple.finder md.obsidian -n 50
@@ -62,7 +62,26 @@ The config is `~/.config/ssg/init.lua`, or `$SSG_CONFIG` if set.
 ```lua
 ssg.bind("alt-o", "summon", { app = "md.obsidian" })
 ssg.bind("alt-q", "focus.previous")
+
+-- A key can run a Lua function. This one is a mark: alt-shift-m remembers
+-- the front app and alt-' brings it back.
+local mark
+ssg.bind("alt-shift-m", function() mark = ssg.front() end)
+ssg.bind("alt-quote", function()
+  if mark then ssg.summon(mark) end
+end)
 ```
+
+| Lua | |
+|---|---|
+| `ssg.bind(chord, method [, params])` | bind a key to a command, such as `"summon"` |
+| `ssg.bind(chord, function)` | bind a key to a Lua function |
+| `ssg.front()` | the front app as `{ bundle_id, path, pid }`, or nil |
+| `ssg.apps()` | the running apps, most recently active first |
+| `ssg.summon(app)` | bring an app forward: a bundle id, or a table from `front()`/`apps()` |
+
+Functions read the apps as they were when the key was pressed. Lua state, such
+as a mark, lasts until the config reloads.
 
 ## Permissions
 
@@ -80,7 +99,7 @@ shell profile: only you should be able to write it.
 
 ## Trying it in place of skhd's app keys
 
-`scripts/ssg-mode` hands the app keys (summon, previous app, marks) between skhd
+`scripts/ssg-mode` hands the app keys (summon, previous app, a mark) between skhd
 and the dev build. It needs an skhdrc that loads those keys from
 `~/.config/skhd/apps` (`.load "apps"`).
 

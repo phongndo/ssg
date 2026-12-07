@@ -17,10 +17,10 @@ TEST_CASE("requests parse into commands") {
   CHECK(r->id == "3");
   CHECK(std::get<Summon>(r->command).app == "md.obsidian");
 
-  r = parse_request(R"({"jsonrpc":"2.0","id":"x","method":"mark.jump"})");
+  r = parse_request(R"({"jsonrpc":"2.0","id":"x","method":"focus.previous"})");
   REQUIRE(r);
   CHECK(r->id == R"("x")");
-  CHECK(std::get<MarkJump>(r->command).name == "default");
+  CHECK(std::holds_alternative<FocusPrevious>(r->command));
 
   // A notification has no id and gets no reply.
   r = parse_request(R"({"jsonrpc":"2.0","method":"ping","extra":true})");
@@ -65,23 +65,25 @@ TEST_CASE("replies carry results, and failures become errors with a code") {
   REQUIRE(reply);
   CHECK(reply->ok);
 
-  reply = parse_reply(reply_line(R"("a")", Failure{"no_mark", "no mark named \"x\""}));
+  reply = parse_reply(reply_line(R"("a")", Failure{"no_previous", "no app named \"x\""}));
   REQUIRE(reply);
   CHECK_FALSE(reply->ok);
   CHECK(reply->code == kCommandFailed);
-  CHECK(reply->data_code == "no_mark");
-  CHECK(reply->message == R"(no mark named "x")");
+  CHECK(reply->data_code == "no_previous");
+  CHECK(reply->message == R"(no app named "x")");
 }
 
 TEST_CASE("the state snapshot lists bindings with their parameters") {
   State state;
   state.apps = {{5, {"md.obsidian", "/Applications/Obsidian.app"}}};
   state.front = 5;
-  state.marks["default"] = {"md.obsidian", ""};
-  state.bindings = {{*parse_chord("alt-o"), Summon{"md.obsidian", ""}, "init.lua:2"}};
+  state.bindings = {{*parse_chord("alt-o"), Summon{"md.obsidian", ""}, "init.lua:2"},
+                    {*parse_chord("alt-m"), LuaFunction{1, 1}, "init.lua:3"}};
   auto reply = parse_reply(reply_line("1", Snapshot{state}));
   REQUIRE(reply);
   CHECK(reply->result.find(R"("chord":"alt-o","method":"summon","params":{"app":"md.obsidian","path":""})") !=
+        std::string::npos);
+  CHECK(reply->result.find(R"("chord":"alt-m","method":"lua","params":null,"source":"init.lua:3")") !=
         std::string::npos);
   CHECK(reply->result.find(R"("front":5)") != std::string::npos);
 }

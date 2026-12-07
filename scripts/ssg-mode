@@ -1,5 +1,5 @@
 #!/bin/bash
-# Hands the app keys (summon, previous app, marks) between skhd and the ssg dev
+# Hands the app keys (summon, previous app, a mark) between skhd and the ssg dev
 # build, and keeps the installed ssg up to date with this checkout.
 #
 #   ssg-mode on       build ssg, install it, run it under launchd, and take the

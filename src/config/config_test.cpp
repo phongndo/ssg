@@ -18,7 +18,13 @@ struct TempConfig {
     std::ofstream(path) << body;
   }
   ~TempConfig() { std::filesystem::remove(path); }
-  auto load() const { return config::load(path.string(), std::chrono::milliseconds(200)); }
+  auto load(config::Runtime& lua, const config::World& world = {}) const {
+    return lua.load(path.string(), world, std::chrono::milliseconds(200));
+  }
+  auto load() const {
+    config::Runtime lua;
+    return load(lua);
+  }
 };
 
 }  // namespace
@@ -30,14 +36,116 @@ for key, app in pairs(apps) do
   ssg.bind("alt-" .. key, "summon", { app = app })
 end
 ssg.bind("alt-q", "focus.previous")
-ssg.bind("alt-shift-m", "mark.set", { name = "default" })
-ssg.bind("alt-0x27", "mark.jump", {})
+ssg.bind("alt-shift-m", "summon", { app = "md.obsidian" })
+ssg.bind("alt-0x27", function() end)
 )");
   auto bindings = cfg.load();
   REQUIRE_MESSAGE(bindings, bindings.error());
   REQUIRE(bindings->size() == 5);
-  CHECK(std::get<MarkJump>(bindings->back().command).name == "default");
+  CHECK(std::get<Summon>(std::get<Command>(bindings->at(3).action)).app == "md.obsidian");
+  CHECK(std::holds_alternative<LuaFunction>(bindings->back().action));
   CHECK(bindings->back().source.ends_with(".lua:8"));
+}
+
+namespace {
+
+const config::World kWorld{Pid{10}, {{10, {"a.one", "/Applications/One.app"}}, {20, {"b.two", ""}}}};
+
+LuaFunction function_for(const std::vector<Binding>& bindings, std::string_view chord) {
+  for (const auto& b : bindings) {
+    if (format_chord(b.chord) == chord) return std::get<LuaFunction>(b.action);
+  }
+  FAIL("no binding for ", chord);
+  return {};
+}
+
+}  // namespace
+
+TEST_CASE("functions bound to keys read the world and issue commands") {
+  TempConfig cfg(R"(
+local marks = {}
+ssg.bind("alt-shift-m", function() marks.default = ssg.front() end)
+ssg.bind("alt-quote", function() if marks.default then ssg.summon(marks.default) end end)
+ssg.bind("alt-p", function() ssg.summon(ssg.apps()[2].bundle_id) end)
+)");
+  config::Runtime lua;
+  auto bindings = cfg.load(lua);
+  REQUIRE_MESSAGE(bindings, bindings.error());
+  LuaFunction set = function_for(*bindings, "alt-shift-m");
+  LuaFunction jump = function_for(*bindings, "alt-quote");
+
+  auto commands = lua.call(jump, kWorld);
+  REQUIRE(commands);
+  CHECK(commands->empty());  // nothing marked yet
+
+  REQUIRE(lua.call(set, kWorld));
+  commands = lua.call(jump, config::World{Pid{20}, kWorld.apps});
+  REQUIRE(commands);
+  REQUIRE(commands->size() == 1);
+  CHECK(std::get<Summon>(commands->front()).app == "a.one");
+  CHECK(std::get<Summon>(commands->front()).path == "/Applications/One.app");
+
+  commands = lua.call(function_for(*bindings, "alt-p"), kWorld);
+  REQUIRE(commands);
+  REQUIRE(commands->size() == 1);
+  CHECK(std::get<Summon>(commands->front()).app == "b.two");
+}
+
+TEST_CASE("a function's errors are reported, and one that never returns is stopped") {
+  TempConfig cfg(R"(
+ssg.bind("alt-e", function() error("boom") end)
+ssg.bind("alt-l", function() while true do end end)
+ssg.bind("alt-b", function() ssg.bind("alt-z", "ping") end)
+ssg.bind("alt-s", function() ssg.summon(42) end)
+ssg.bind("alt-f", function() for i = 1, 100 do ssg.summon("a.one") end end)
+)");
+  config::Runtime lua;
+  auto bindings = cfg.load(lua);
+  REQUIRE_MESSAGE(bindings, bindings.error());
+  auto error_of = [&](std::string_view chord) {
+    auto result = lua.call(function_for(*bindings, chord), kWorld, std::chrono::milliseconds(50));
+    REQUIRE_FALSE(result);
+    return result.error();
+  };
+  CHECK(error_of("alt-e").find(".lua:2: boom") != std::string::npos);
+  CHECK(error_of("alt-l").find("ran longer than 50 ms") != std::string::npos);
+  CHECK(error_of("alt-b").find("only while the config loads") != std::string::npos);
+  CHECK(error_of("alt-s").find("needs a bundle id") != std::string::npos);
+  CHECK(error_of("alt-f").find("at most 64 commands") != std::string::npos);
+  // Still usable after all that.
+  CHECK(lua.call(function_for(*bindings, "alt-e"), kWorld).error().find("boom") != std::string::npos);
+}
+
+TEST_CASE("functions belong to the config that loaded them") {
+  TempConfig first("ssg.bind('alt-a', function() ssg.summon('a.one') end)");
+  TempConfig broken("ssg.bind('alt-a', function() end)\nerror('broken')");
+  TempConfig second("ssg.bind('alt-a', function() ssg.summon('b.two') end)");
+  config::Runtime lua;
+  auto loaded = first.load(lua);
+  REQUIRE(loaded);
+  LuaFunction old = function_for(*loaded, "alt-a");
+
+  // A failed reload keeps the config that last loaded, functions and all.
+  REQUIRE_FALSE(broken.load(lua));
+  auto commands = lua.call(old, kWorld);
+  REQUIRE(commands);
+  CHECK(std::get<Summon>(commands->at(0)).app == "a.one");
+
+  // After a reload, the old config's functions do nothing.
+  loaded = second.load(lua);
+  REQUIRE(loaded);
+  commands = lua.call(old, kWorld);
+  REQUIRE(commands);
+  CHECK(commands->empty());
+  commands = lua.call(function_for(*loaded, "alt-a"), kWorld);
+  REQUIRE(commands);
+  CHECK(std::get<Summon>(commands->at(0)).app == "b.two");
+}
+
+TEST_CASE("ssg.summon belongs in functions, and functions take no parameters") {
+  CHECK(TempConfig("ssg.summon('a.one')").load().error().find("inside a function bound to a key") != std::string::npos);
+  CHECK(TempConfig("ssg.bind('alt-x', function() end, {})").load().error().find("no parameters") != std::string::npos);
+  CHECK(TempConfig("ssg.bind('alt-x', 42)").load().error().find("or a function") != std::string::npos);
 }
 
 TEST_CASE("config errors name the line and keep nothing") {
@@ -79,13 +187,15 @@ TEST_CASE("a config that never finishes is stopped") {
 }
 
 TEST_CASE("a missing config says how to fix it") {
-  auto result = config::load("/nonexistent/ssg/init.lua");
+  config::Runtime lua;
+  auto result = lua.load("/nonexistent/ssg/init.lua");
   REQUIRE_FALSE(result);
   CHECK(result.error().find("create it") != std::string::npos);
 }
 
 TEST_CASE("the example config loads") {
-  auto bindings = config::load(SSG_EXAMPLE_CONFIG);
+  config::Runtime lua;
+  auto bindings = lua.load(SSG_EXAMPLE_CONFIG);
   REQUIRE_MESSAGE(bindings, bindings.error());
   CHECK(bindings->size() == 13);
 }

@@ -24,6 +24,11 @@ end
 -- Back to the app that was in front before this one.
 ssg.bind("alt-q", "focus.previous")
 
--- A one-off mark: alt-shift-m remembers the front app, alt-' summons it.
-ssg.bind("alt-shift-m", "mark.set")
-ssg.bind("alt-quote", "mark.jump")
+-- A mark, in Lua: alt-shift-m remembers the front app, alt-' summons it.
+-- Keys can run any Lua function; ssg.front(), ssg.apps() and ssg.summon()
+-- are the pieces to build with.
+local mark
+ssg.bind("alt-shift-m", function() mark = ssg.front() end)
+ssg.bind("alt-quote", function()
+  if mark then ssg.summon(mark) end
+end)

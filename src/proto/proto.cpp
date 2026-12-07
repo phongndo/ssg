@@ -29,8 +29,6 @@ struct WriteOpts : glz::opts {
 constexpr MethodInfo kMethods[] = {
     {"summon", "Bring an app to the front, launching it if needed: app=<bundle id> [path=<.app>]", "app"},
     {"focus.previous", "Bring back the app that was in front before this one", ""},
-    {"mark.set", "Remember the front app under a name: [name=default]", "name"},
-    {"mark.jump", "Summon the app remembered under a name: [name=default]", "name"},
     {"wait.front", "Wait until an app is in front: app=<bundle id> [timeout_ms=2000]", "app"},
     {"ping", "Check that the daemon answers", ""},
     {"state", "Print ssg's state as JSON", ""},
@@ -80,7 +78,6 @@ using Reader = std::expected<Command, RequestError> (*)(std::string_view);
 const std::map<std::string_view, Reader>& readers() {
   static const std::map<std::string_view, Reader> table = {
       {"summon", &read_params<Summon>},        {"focus.previous", &read_params<FocusPrevious>},
-      {"mark.set", &read_params<MarkSet>},     {"mark.jump", &read_params<MarkJump>},
       {"wait.front", &read_params<WaitFront>}, {"ping", &read_params<Ping>},
       {"state", &read_params<QueryState>},     {"reload", &read_params<Reload>},
       {"doctor", &read_params<Doctor>},
@@ -96,18 +93,24 @@ std::optional<std::string> validate(const Command& command) {
     if (c->app.empty()) return "wait.front needs app, a bundle id";
     if (c->timeout_ms > 60000) return "wait.front timeout_ms is at most 60000";
   }
-  if (auto* c = std::get_if<MarkSet>(&command); c && c->name.empty()) return "a mark needs a name";
-  if (auto* c = std::get_if<MarkJump>(&command); c && c->name.empty()) return "a mark needs a name";
   return std::nullopt;
 }
 
-// The state as clients see it.
+// The state as clients see it. A key bound to a Lua function shows as the
+// method "lua", with null parameters.
 struct BindingView {
   std::string chord;
   std::string_view method;
   glz::raw_json params;
   std::string source;
 };
+
+BindingView binding_view(const Binding& b) {
+  if (const auto* command = std::get_if<Command>(&b.action)) {
+    return {format_chord(b.chord), method_name(*command), {params_json(*command)}, b.source};
+  }
+  return {format_chord(b.chord), "lua", {"null"}, b.source};
+}
 struct SummonView {
   std::string app;
   std::string_view phase;
@@ -116,7 +119,6 @@ struct StateView {
   std::string_view version;
   std::optional<Pid> front;
   std::vector<RunningApp> apps;
-  const std::map<std::string, AppRef, std::less<>>* marks;
   std::vector<BindingView> bindings;
   const ConfigStatus* config;
   const Capabilities* caps;
@@ -150,10 +152,8 @@ std::string json(const T& value) {
 struct ResultWriter {
   std::string operator()(const Snapshot& s) const {
     const State& st = s.state;
-    StateView view{kVersion, st.front, st.apps, &st.marks, {}, &st.config, &st.caps, {}, st.waits.size()};
-    for (const auto& b : st.bindings) {
-      view.bindings.push_back({format_chord(b.chord), method_name(b.command), {params_json(b.command)}, b.source});
-    }
+    StateView view{kVersion, st.front, st.apps, {}, &st.config, &st.caps, {}, st.waits.size()};
+    for (const auto& b : st.bindings) view.bindings.push_back(binding_view(b));
     if (st.summon) view.summon = SummonView{st.summon->app.bundle_id, phase_name(st.summon->phase)};
     return json(view);
   }
