@@ -1,0 +1,3 @@
+# Each folder is one module, with its code, its tests and its build rules.
+# Modules include each other from here: #include "core/model.hpp".
+add_subdirectory(core)      # state, events, effects and the pure reducer
