@@ -77,10 +77,18 @@ TEST_CASE("connections past the limit are turned away and the server keeps answe
   REQUIRE(server);
   server_ptr = server->get();
 
+  // On macOS a connect is refused outright, not queued, while the listen
+  // backlog is full, which a burst of 300 can do when the server is slow to
+  // accept (under sanitizers on a busy runner). Retry until it drains.
   std::vector<ipc::Client> held;
   for (int i = 0; i < 300; ++i) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     auto c = ipc::Client::connect(path);
-    REQUIRE(c);
+    while (!c && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      c = ipc::Client::connect(path);
+    }
+    REQUIRE_MESSAGE(c, c.error());
     held.push_back(std::move(*c));
   }
   // The first 256 are served; the rest were closed on arrival.
