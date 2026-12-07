@@ -9,6 +9,7 @@
 #include <sys/resource.h>
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <csignal>
 #include <format>
@@ -27,7 +28,7 @@ class Daemon {
  public:
   explicit Daemon(const DaemonOptions& options)
       : options_(options),
-        lua_queue_(dispatch_queue_create("dev.ssg.lua", DISPATCH_QUEUE_SERIAL)),
+        lua_queue_(dispatch_queue_create("dev.ssg.lua", platform::serial_queue())),
         lua_(std::make_unique<config::Runtime>()) {}
 
   ~Daemon() { dispatch_release(lua_queue_); }
@@ -129,8 +130,23 @@ class Daemon {
   void dispatch(const Event& event) {
     Step step = reduce(std::move(state_), event);
     state_ = std::move(step.state);
+    check(event);
     if (std::holds_alternative<ConfigLoaded>(event) || std::holds_alternative<Started>(event)) publish_chords();
     for (auto& effect : step.effects) std::visit([this](auto& e) { perform(e); }, effect);
+    snapshot_.reset();
+  }
+
+  // The reducer's invariants, checked after every step: microseconds for a
+  // few dozen windows. A broken one is a bug in ssg; log it once until the
+  // state is consistent again, and stop a debug build at it.
+  void check(const Event& event) {
+    auto broken = violation(state_);
+    if (broken && !broken_) {
+      platform::log(Log::Level::Error, std::format("invariant broken after event #{} ({}): {}", event.index(),
+                                                   event_name(event), *broken));
+      assert(false && "a reducer invariant broke; see the log");
+    }
+    broken_ = broken.has_value();
   }
 
   void publish_chords() {
@@ -142,6 +158,12 @@ class Daemon {
   }
 
   void perform(const Activate& e) { workspace_->activate(e.pid); }
+
+  void perform(const Reopen& e) { workspace_->reopen(e.pid); }
+
+  void perform(const MoveWindow& e) { windows_->set_frame(e.pid, e.id, e.target, e.seq); }
+
+  void perform(const RaiseWindow& e) { windows_->raise(e.pid, e.id, e.seq); }
 
   void perform(const ForceFront& e) {
     if (!workspace_->force_front(e.pid)) {
@@ -169,14 +191,36 @@ class Daemon {
     });
   }
 
-  config::World world() const { return {state_.front, state_.apps, state_.windows, state_.focused, state_.screens}; }
+  config::World world() const {
+    return {state_.front, state_.apps,      state_.windows,   state_.focused, state_.screens,
+            state_.homes, state_.pointer_x, state_.pointer_y, state_.store};
+  }
+
+  // The world as this event left it, made once for all the hooks the event
+  // runs: an app quitting runs one per window, and each copy holds the store.
+  std::shared_ptr<const config::World> snapshot() {
+    if (!snapshot_) snapshot_ = std::make_shared<const config::World>(world());
+    return snapshot_;
+  }
 
   void perform(const LoadConfig& e) {
-    on_lua([this, path = e.path, w = world()] {
+    on_lua([this, path = e.path] {
+      // Read the world only now, on the main queue: Lua jobs queued before
+      // this load have posted their commands there (store.set among them),
+      // and those must land before the config reads the store back.
+      struct Read {
+        const Daemon* self;
+        config::World world;
+      } read{this, {}};
+      dispatch_sync_f(dispatch_get_main_queue(), &read, [](void* context) {
+        auto* r = static_cast<Read*>(context);
+        r->world = r->self->world();
+      });
+      const config::World& w = read.world;
       auto loaded = lua_->load(path, w);
       platform::on_main([this, result = std::move(loaded)] {
         if (result) {
-          dispatch(ConfigLoaded{*result, platform::now()});
+          dispatch(ConfigLoaded{result->bindings, result->hooks, platform::now()});
         } else {
           dispatch(ConfigFailed{result.error(), platform::now()});
         }
@@ -185,8 +229,8 @@ class Daemon {
   }
 
   void perform(const CallLua& e) {
-    on_lua([this, fn = e.function, w = world()] {
-      auto commands = lua_->call(fn, w);
+    on_lua([this, fn = e.function, window = e.window, gone = e.gone, w = snapshot()] {
+      auto commands = lua_->call(fn, *w, std::chrono::milliseconds(200), window, gone);
       platform::on_main([this, result = std::move(commands)] {
         if (!result) {
           platform::log(Log::Level::Error, result.error());
@@ -204,9 +248,11 @@ class Daemon {
 
   void perform(const Log& e) { platform::log(e.level, e.message); }
 
+  bool broken_ = false;  // an invariant is broken and has been logged
   DaemonOptions options_;
   dispatch_queue_t lua_queue_;
-  std::unique_ptr<config::Runtime> lua_;  // used on lua_queue_ only
+  std::unique_ptr<config::Runtime> lua_;           // used on lua_queue_ only
+  std::shared_ptr<const config::World> snapshot_;  // see snapshot()
   std::vector<dispatch_source_t> signal_sources_;
   platform::Post post_;
   State state_;

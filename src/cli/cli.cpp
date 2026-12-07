@@ -4,13 +4,20 @@
 //   ssg <method> [VALUE] [key=value ...] [--json]
 //   ssg call <method> [JSON]
 //   ssg bench <app> <app> [-n N] [--command 'CMD {}']
+//   ssg check [PATH]
 
 #include "cli/cli.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <expected>
 #include <format>
 #include <print>
+#include <ranges>
 #include <vector>
 
 #include "config/config.hpp"
@@ -57,18 +64,43 @@ void usage(std::FILE* out) {
   std::println(out, "  ssg daemon [--config PATH] [--no-prompt] [--listen-only]");
   std::println(out, "  ssg <method> [VALUE] [key=value ...] [--json]");
   std::println(out, "  ssg call <method> [JSON-PARAMS]");
-  std::println(out, "  ssg bench <bundle-id> <bundle-id> [-n N] [--command 'CMD {{}}']\n");
+  std::println(out, "  ssg bench <bundle-id> <bundle-id> [-n N] [--command 'CMD {{}}']");
+  std::println(out, "  ssg check [PATH]                  load a config as the daemon would, without one running\n");
   std::println(out, "Methods:");
   for (const auto& m : proto::methods()) std::println(out, "  {:<15} {}", m.name, m.summary);
   std::println(out, "\nThe config is {}; the socket is {}.", config::default_path(), ipc::default_socket_path());
 }
 
-// key=value becomes a JSON member. Integers and true/false keep their type.
-std::string json_value(std::string_view value) {
-  if (value == "true" || value == "false") return std::string(value);
-  long long number = 0;
-  auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), number);
-  if (ec == std::errc{} && end == value.data() + value.size()) return std::string(value);
+// Whether `name` is one of the space-separated words in `list`.
+bool listed(std::string_view list, std::string_view name) {
+  for (auto word : std::views::split(list, ' ')) {
+    if (std::string_view(word.begin(), word.end()) == name) return true;
+  }
+  return false;
+}
+
+// key=value becomes a JSON member typed as the method declares: a number
+// only if the whole value is one, true/false for flags, else a string, as
+// typed. "1password.test" stays a string, and so does value=123.
+std::expected<std::string, std::string> json_value(const proto::MethodInfo& info, std::string_view key,
+                                                   std::string_view value) {
+  if (listed(info.numbers, key)) {
+    // std::from_chars for doubles needs macOS 26; strtod, checked to use the
+    // whole value, does the same here.
+    std::string text(value);
+    char* end = nullptr;
+    errno = 0;
+    double number =
+        text.empty() || std::isspace(static_cast<unsigned char>(text[0])) ? 0 : std::strtod(text.c_str(), &end);
+    if (text.empty() || end != text.c_str() + text.size() || errno != 0 || !std::isfinite(number)) {
+      return std::unexpected(std::format("{} needs a number, not '{}'", key, value));
+    }
+    return std::format("{}", number);  // as JSON writes it: "1." and "01" are not JSON
+  }
+  if (listed(info.flags, key)) {
+    if (value == "true" || value == "false") return std::string(value);
+    return std::unexpected(std::format("{} needs true or false, not '{}'", key, value));
+  }
   return json_string(value);
 }
 
@@ -84,13 +116,22 @@ int run_method(std::string_view method, std::span<char*> args) {
 
   bool as_json = false;
   std::vector<std::string> members;
+  auto add = [&](std::string_view key, std::string_view value) {
+    auto json = json_value(*info, key, value);
+    if (!json) {
+      std::println(stderr, "ssg: {}: {}", method, json.error());
+      return false;
+    }
+    members.push_back(std::format("{}:{}", json_string(key), *json));
+    return true;
+  };
   for (std::string_view arg : args) {
     if (arg == "--json") {
       as_json = true;
     } else if (auto eq = arg.find('='); eq != std::string_view::npos && !arg.starts_with('-')) {
-      members.push_back(std::format("{}:{}", json_string(arg.substr(0, eq)), json_value(arg.substr(eq + 1))));
+      if (!add(arg.substr(0, eq), arg.substr(eq + 1))) return kUsage;
     } else if (!info->positional.empty() && !arg.starts_with('-')) {
-      members.push_back(std::format("{}:{}", json_string(info->positional), json_string(arg)));
+      if (!add(info->positional, arg)) return kUsage;
     } else {
       std::println(stderr, "ssg: {} does not take '{}'", method, arg);
       return kUsage;
@@ -137,8 +178,29 @@ int run_call(std::span<char*> args) {
   return reply && reply->ok ? kOk : kFailed;
 }
 
+// Loads the config in a Lua state of its own, as the daemon would, and says
+// whether it loads: `ssg-mode update` runs it before restarting, so a config
+// the new build cannot load never costs the keys that work now.
+int run_check(std::span<char*> args) {
+  if (args.size() > 1) {
+    std::println(stderr, "usage: ssg check [PATH]");
+    return kUsage;
+  }
+  std::string path = args.empty() ? config::default_path() : std::string(args[0]);
+  config::Runtime lua;
+  auto loaded = lua.load(path);
+  if (!loaded) {
+    std::println(stderr, "ssg: {} does not load: {}", path, loaded.error());
+    return kFailed;
+  }
+  std::println("{} loads: {} bindings, {} hooks", path, loaded->bindings.size(), loaded->hooks.size());
+  return kOk;
+}
+
 int run_daemon_command(std::span<char*> args) {
-  DaemonOptions options{config::default_path(), ipc::default_socket_path()};
+  DaemonOptions options;
+  options.config_path = config::default_path();
+  options.socket_path = ipc::default_socket_path();
   for (std::size_t i = 0; i < args.size(); ++i) {
     std::string_view arg = args[i];
     if (arg == "--config" && i + 1 < args.size()) {
@@ -178,5 +240,6 @@ int ssg::run(int argc, char** argv) {
   if (command == "daemon") return run_daemon_command(rest);
   if (command == "call") return run_call(rest);
   if (command == "bench") return run_bench(rest);
+  if (command == "check") return run_check(rest);
   return run_method(command, rest);
 }

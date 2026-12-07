@@ -1,16 +1,12 @@
 #!/bin/bash
-# Hands the app keys (summon, previous app, a mark) between skhd and the ssg dev
-# build, and keeps the installed ssg up to date with this checkout.
+# Runs the ssg dev build as your window manager, and keeps the installed ssg
+# up to date with this checkout.
 #
-#   ssg-mode on       build ssg, install it, run it under launchd, and take the
-#                     app keys from skhd
-#   ssg-mode off      stop ssg and give the app keys back to skhd
+#   ssg-mode on       build ssg, install it and run it under launchd
+#   ssg-mode off      stop ssg
 #   ssg-mode update   rebuild and restart ssg (while on)
-#   ssg-mode status   who has the app keys, and ssg doctor
+#   ssg-mode status   whether ssg runs, and ssg doctor
 #   ssg-mode log      follow ssg's log
-#
-# skhd's config loads its app keys from ~/.config/skhd/apps. Off, that is a
-# link to the skhd bindings; on, it is empty and ssg binds the keys instead.
 
 set -euo pipefail
 
@@ -23,7 +19,6 @@ label=dev.ssg
 plist="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/ssg.log"
 config="$config_home/ssg/init.lua"
-skhd_apps="$config_home/skhd/apps"
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -32,7 +27,6 @@ die() {
 }
 
 loaded() { launchctl print "gui/$uid/$label" >/dev/null 2>&1; }
-skhd_label() { launchctl list | awk '$3 ~ /skhd/ { print $3; exit }'; }
 
 in_dev_shell() {
   if [ -n "${IN_NIX_SHELL:-}" ]; then
@@ -67,49 +61,48 @@ install_binary() {
   say "installed $bin"
 }
 
-restart_skhd() {
-  local skhd
-  skhd=$(skhd_label)
-  if [ -n "$skhd" ]; then
-    launchctl kickstart -k "gui/$uid/$skhd"
-  else
-    say "warning: skhd is not running under launchd; restart it yourself"
-  fi
+# xml TEXT: TEXT escaped for a plist <string>.
+xml() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
-skhd_loads_apps() { grep -q '^\.load "apps"' "$config_home/skhd/skhdrc" 2>/dev/null; }
-
-keys_to_ssg() {
-  rm -f "$skhd_apps"
-  printf '# ssg has the app keys (ssg-mode on); "ssg-mode off" gives them back.\n' >"$skhd_apps"
-  restart_skhd
-}
-
-keys_to_skhd() {
-  rm -f "$skhd_apps"
-  ln -s apps.skhd "$skhd_apps"
-  restart_skhd
-}
-
+# write_plist: the launchd agent. It is written beside the plist and checked
+# first, so a bad path never replaces the plist launchd uses.
 write_plist() {
+  local args new="$plist.new"
+  args="<string>$(xml "$bin")</string><string>daemon</string>"
   mkdir -p "$(dirname "$plist")" "$(dirname "$log")"
-  cat >"$plist" <<EOF
+  cat >"$new" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
-  <array><string>$bin</string><string>daemon</string></array>
+  <array>$args</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Interactive</string>
   <key>ThrottleInterval</key><integer>5</integer>
-  <key>StandardOutPath</key><string>$log</string>
-  <key>StandardErrorPath</key><string>$log</string>
+  <key>StandardOutPath</key><string>$(xml "$log")</string>
+  <key>StandardErrorPath</key><string>$(xml "$log")</string>
 </dict>
 </plist>
 EOF
+  if ! plutil -lint "$new" >/dev/null; then
+    rm -f "$new"
+    die "could not write a valid launchd plist; ssg is unchanged"
+  fi
+  mv -f "$new" "$plist"
+}
+
+# check_config BINARY: whether BINARY loads the config, so an update never
+# leaves ssg running without keys.
+check_config() {
+  [ -e "$config" ] || return 0
+  if ! "$1" check "$config"; then
+    die "the new build cannot load $config (above); fix it, then run this again. ssg is unchanged"
+  fi
 }
 
 wait_for_ssg() {
@@ -140,8 +133,6 @@ ask_for_accessibility() {
 
 case "${1:-}" in
   on)
-    skhd_loads_apps ||
-      die "skhd binds the app keys itself; switch to the nix-config that loads them from skhd/apps first (hm)"
     build
     install_binary
     ln -sfn "$repo/scripts/ssg-mode" "$HOME/.local/bin/ssg-mode"
@@ -150,31 +141,28 @@ case "${1:-}" in
       cp "$repo/examples/init.lua" "$config"
       say "wrote $config from examples/init.lua"
     fi
-    keys_to_ssg
     write_plist
     if ! start_ssg; then
-      # Never leave the app keys with nobody.
       launchctl bootout "gui/$uid/$label" 2>/dev/null || true
       rm -f "$plist"
-      keys_to_skhd
-      die "ssg did not start, so skhd has the app keys again; see $log"
+      die "ssg did not start; see $log"
     fi
-    say "ssg is on: it has the app keys, and skhd keeps the rest"
+    say "ssg is on"
     "$bin" doctor || true
     ask_for_accessibility
     ;;
   off)
     if loaded; then launchctl bootout "gui/$uid/$label"; fi
     rm -f "$plist"
-    if skhd_loads_apps; then keys_to_skhd; fi
-    say "ssg is off: skhd has the app keys again"
+    say "ssg is off"
     ;;
   update)
     build
+    check_config "$repo/build/release/ssg"
     install_binary
     if loaded; then
       launchctl kickstart -k "gui/$uid/$label"
-      wait_for_ssg || die "ssg did not restart; see $log, or \`ssg-mode off\` to give skhd the keys"
+      wait_for_ssg || die "ssg did not restart; see $log"
       say "ssg restarted with the new build"
       "$bin" doctor || true
     else
@@ -183,22 +171,13 @@ case "${1:-}" in
     ;;
   status)
     if loaded; then say "ssg: on (launchd $label)"; else say "ssg: off"; fi
-    if ! skhd_loads_apps; then
-      say "app keys: skhd (its skhdrc binds them itself, so ssg-mode cannot switch them yet)"
-    elif [ -L "$skhd_apps" ]; then
-      say "app keys: skhd"
-    elif [ -e "$skhd_apps" ]; then
-      say "app keys: ssg"
-    else
-      say "app keys: nobody (no $skhd_apps)"
-    fi
     if loaded; then "$bin" doctor || true; fi
     ;;
   log)
     exec tail -n 40 -f "$log"
     ;;
   *)
-    sed -n '2,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+    sed -n '2,9s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
     exit 2
     ;;
 esac

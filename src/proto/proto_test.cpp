@@ -47,7 +47,7 @@ TEST_CASE("bad requests get the matching JSON-RPC error") {
 
 TEST_CASE("every method parses its own parameters back") {
   for (const auto& m : methods()) {
-    std::string params = m.positional.empty() ? "{}" : std::format(R"({{"{}":"v"}})", m.positional);
+    std::string params(m.example);
     auto command = parse_params(m.name, params);
     REQUIRE_MESSAGE(command, m.name);
     CHECK(method_name(*command) == m.name);
@@ -81,7 +81,8 @@ TEST_CASE("the state snapshot lists bindings with their parameters") {
                     {*parse_chord("alt-m"), LuaFunction{1, 1}, "init.lua:3"}};
   auto reply = parse_reply(reply_line("1", Snapshot{state}));
   REQUIRE(reply);
-  CHECK(reply->result.find(R"("chord":"alt-o","method":"summon","params":{"app":"md.obsidian","path":""})") !=
+  CHECK(reply->result.find(
+            R"("chord":"alt-o","method":"summon","params":{"app":"md.obsidian","path":"","launch":true})") !=
         std::string::npos);
   CHECK(reply->result.find(R"("chord":"alt-m","method":"lua","params":null,"source":"init.lua:3")") !=
         std::string::npos);
@@ -98,7 +99,7 @@ TEST_CASE("the state snapshot lists windows, focused windows and screens") {
   REQUIRE(reply);
   CHECK(reply->result.find(
             R"("windows":[{"id":9,"pid":5,"title":"notes","frame":{"x":10,"y":44,"w":800,"h":600},"standard":true,)"
-            R"("minimized":false,"fullscreen":false}])") != std::string::npos);
+            R"("minimized":false,"fullscreen":false,"space":0}])") != std::string::npos);
   CHECK(reply->result.find(R"("focused":{"5":9})") != std::string::npos);
   CHECK(reply->result.find(R"("visible":{"x":0,"y":33,"w":1728,"h":1084})") != std::string::npos);
 }

@@ -1,5 +1,6 @@
 #include "config/config.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -30,7 +31,7 @@ constexpr const char* kSessionKey = "ssg.session";
 constexpr const char* kFunctionsKey = "ssg.functions";  // functions bound to keys, by LuaFunction::index
 
 // A function bound to a key may issue at most this many commands per call.
-constexpr std::size_t kMaxCommands = 64;
+constexpr std::size_t kMaxCommands = 256;  // a layout sets one frame per window
 
 // One config's Lua state and what the functions ssg gives it need. Lua finds
 // it through an upvalue, or the registry in the hook.
@@ -40,6 +41,7 @@ struct Session {
   // While the config loads: the bindings it makes.
   bool loading = false;
   std::vector<Binding> bindings;
+  std::vector<Hook> hooks;
   // While a bound function runs: the commands it issues.
   std::vector<Command>* commands = nullptr;
   // While Lua runs: when to stop it, and what to say.
@@ -159,6 +161,35 @@ std::string where(lua_State* L) {
   return "?";
 }
 
+// Keeps the function at `index` in the registry, for calls after the config
+// has loaded.
+LuaFunction keep_function(lua_State* L, Session& s, int index) {
+  lua_getfield(L, LUA_REGISTRYINDEX, kFunctionsKey);
+  auto slot = static_cast<std::uint32_t>(lua_rawlen(L, -1) + 1);
+  lua_pushvalue(L, index);
+  lua_rawseti(L, -2, slot);
+  lua_pop(L, 1);
+  return LuaFunction{s.generation, slot};
+}
+
+// ssg.on(event, function): "window.created", "window.closed", "window.state"
+// or "window.changed".
+std::string on(lua_State* L, Session& s) {
+  if (!s.loading) return "ssg.on works only while the config loads, at its top level";
+  std::string_view event = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : "";
+  if (event != kWindowCreated && event != kWindowChanged && event != kWindowClosed && event != kWindowState) {
+    return std::format("ssg.on needs an event first: \"{}\", \"{}\", \"{}\" or \"{}\"", kWindowCreated, kWindowClosed,
+                       kWindowState, kWindowChanged);
+  }
+  if (lua_type(L, 2) != LUA_TFUNCTION) return "ssg.on needs a function second";
+  s.hooks.push_back({std::string(event), keep_function(L, s, 2), where(L)});
+  return {};
+}
+
+int l_on(lua_State* L) {
+  return finish(L, on(L, session(L)));
+}
+
 // ssg.bind(chord, method [, params]) or ssg.bind(chord, function)
 std::string bind(lua_State* L, Session& s) {
   if (!s.loading) return "ssg.bind works only while the config loads, at its top level";
@@ -182,12 +213,7 @@ std::string bind(lua_State* L, Session& s) {
   }
 
   if (action == LUA_TFUNCTION) {
-    lua_getfield(L, LUA_REGISTRYINDEX, kFunctionsKey);
-    auto index = static_cast<std::uint32_t>(lua_rawlen(L, -1) + 1);
-    lua_pushvalue(L, 2);
-    lua_rawseti(L, -2, index);
-    lua_pop(L, 1);
-    s.bindings.push_back({*chord, LuaFunction{s.generation, index}, where(L)});
+    s.bindings.push_back({*chord, keep_function(L, s, 2), where(L)});
     return {};
   }
 
@@ -199,9 +225,7 @@ std::string bind(lua_State* L, Session& s) {
   }
   auto command = proto::parse_params(lua_tostring(L, 2), params);
   if (!command) return command.error().message;
-  if (std::holds_alternative<WaitFront>(*command) || std::holds_alternative<QueryState>(*command)) {
-    return std::format("{} answers a client, so a key cannot run it", method_name(*command));
-  }
+  if (!keyable(*command)) return std::format("{} answers a client, so a key cannot run it", method_name(*command));
   s.bindings.push_back({*chord, std::move(*command), where(L)});
   return {};
 }
@@ -223,8 +247,17 @@ std::string field(lua_State* L, int index, const char* name) {
   return out;
 }
 
+// Queues a command a key's function issued, up to kMaxCommands per call.
+std::string issue(Session& s, Command command) {
+  if (s.commands->size() >= kMaxCommands) {
+    return std::format("a function bound to a key can issue at most {} commands", kMaxCommands);
+  }
+  s.commands->push_back(std::move(command));
+  return {};
+}
+
 // ssg.summon(app): a bundle id, or a table with bundle_id (and path), such as
-// ssg.front() returns.
+// ssg.front() returns. A table may say launch = false.
 std::string summon(lua_State* L, Session& s) {
   if (!s.commands) return "ssg.summon runs inside a function bound to a key, not while the config loads";
   Summon command;
@@ -235,19 +268,41 @@ std::string summon(lua_State* L, Session& s) {
   } else if (lua_type(L, 1) == LUA_TTABLE) {
     command.app = field(L, 1, "bundle_id");
     command.path = field(L, 1, "path");
+    lua_getfield(L, 1, "launch");
+    if (lua_type(L, -1) == LUA_TBOOLEAN) command.launch = lua_toboolean(L, -1);
+    lua_pop(L, 1);
   } else {
     return "ssg.summon needs a bundle id such as \"md.obsidian\", or an app from ssg.front() or ssg.apps()";
   }
   if (command.app.empty()) return "ssg.summon needs a bundle id such as \"md.obsidian\"";
-  if (s.commands->size() >= kMaxCommands) {
-    return std::format("a function bound to a key can issue at most {} commands", kMaxCommands);
-  }
-  s.commands->push_back(std::move(command));
-  return {};
+  return issue(s, std::move(command));
 }
 
 int l_summon(lua_State* L) {
   return finish(L, summon(L, session(L)));
+}
+
+// ssg.run(method [, params]): any command a key could run, such as
+// ssg.run("window.frame", { id = w.id, x = 0, y = 0, w = 800, h = 600 }).
+std::string run(lua_State* L, Session& s) {
+  if (!s.commands) return "ssg.run runs inside a function bound to a key, not while the config loads";
+  if (lua_type(L, 1) != LUA_TSTRING) return "ssg.run needs a method name such as \"window.frame\"";
+  std::string params = "{}";
+  if (lua_type(L, 2) == LUA_TTABLE) {
+    params.clear();
+    if (std::string err = to_json(L, 2, params); !err.empty()) return "parameters: " + err;
+    if (params == "[]") params = "{}";
+  } else if (!lua_isnoneornil(L, 2)) {
+    return "ssg.run's parameters are a table";
+  }
+  auto command = proto::parse_params(lua_tostring(L, 1), params);
+  if (!command) return command.error().message;
+  if (!keyable(*command)) return std::format("{} answers a client, so a function cannot run it", method_name(*command));
+  return issue(s, std::move(*command));
+}
+
+int l_run(lua_State* L) {
+  return finish(L, run(L, session(L)));
 }
 
 void push_app(lua_State* L, const RunningApp& app) {
@@ -296,24 +351,32 @@ void push_rect(lua_State* L, const Rect& r) {
 }
 
 void push_window(lua_State* L, const World& world, const Window& w) {
-  lua_createtable(L, 0, 9);
+  lua_createtable(L, 0, 10);
   lua_pushinteger(L, w.id);
   lua_setfield(L, -2, "id");
   lua_pushinteger(L, w.pid);
   lua_setfield(L, -2, "pid");
+  bool hidden = false;
   for (const auto& app : world.apps) {
     if (app.pid != w.pid) continue;
     lua_pushlstring(L, app.app.bundle_id.data(), app.app.bundle_id.size());
     lua_setfield(L, -2, "app");
+    hidden = app.hidden;
   }
+  lua_pushinteger(L, static_cast<lua_Integer>(w.space));
+  lua_setfield(L, -2, "space");
   lua_pushlstring(L, w.title.data(), w.title.size());
   lua_setfield(L, -2, "title");
   push_rect(L, w.frame);
   lua_setfield(L, -2, "frame");
+  if (auto home = world.homes.find(w.id); home != world.homes.end()) {
+    push_rect(L, home->second);
+    lua_setfield(L, -2, "home");
+  }
   auto focused = world.focused.find(w.pid);
   for (auto [name, value] :
        {std::pair{"standard", w.standard}, std::pair{"minimized", w.minimized}, std::pair{"fullscreen", w.fullscreen},
-        std::pair{"focused", focused != world.focused.end() && focused->second == w.id}}) {
+        std::pair{"focused", focused != world.focused.end() && focused->second == w.id}, std::pair{"hidden", hidden}}) {
     lua_pushboolean(L, value);
     lua_setfield(L, -2, name);
   }
@@ -367,8 +430,35 @@ int l_screens(lua_State* L) {
     lua_setfield(L, -2, "frame");
     push_rect(L, s.visible);
     lua_setfield(L, -2, "visible");
+    lua_pushinteger(L, static_cast<lua_Integer>(s.space));
+    lua_setfield(L, -2, "space");
     lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
   }
+  return 1;
+}
+
+// ssg.pointer(): { x, y }, where the left button last came up.
+int l_pointer(lua_State* L) {
+  const World* world = session(L).world;
+  lua_createtable(L, 0, 2);
+  lua_pushnumber(L, world ? world->pointer_x : 0);
+  lua_setfield(L, -2, "x");
+  lua_pushnumber(L, world ? world->pointer_y : 0);
+  lua_setfield(L, -2, "y");
+  return 1;
+}
+
+// ssg.store(key): the string store.set kept under key, or nil.
+int l_store(lua_State* L) {
+  const World* world = session(L).world;
+  const char* key = luaL_checkstring(L, 1);
+  if (world) {
+    if (auto it = world->store.find(key); it != world->store.end()) {
+      lua_pushlstring(L, it->second.data(), it->second.size());
+      return 1;
+    }
+  }
+  lua_pushnil(L);
   return 1;
 }
 
@@ -422,8 +512,8 @@ struct Runtime::Lua : Session {};
 Runtime::Runtime() = default;
 Runtime::~Runtime() = default;
 
-std::expected<std::vector<Binding>, std::string> Runtime::load(const std::string& path, const World& world,
-                                                               std::chrono::milliseconds limit) {
+std::expected<Config, std::string> Runtime::load(const std::string& path, const World& world,
+                                                 std::chrono::milliseconds limit) {
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) {
     return std::unexpected(std::format("{} does not exist; create it to bind keys", path));
@@ -444,9 +534,11 @@ std::expected<std::vector<Binding>, std::string> Runtime::load(const std::string
   lua_sethook(L, &stop_slow_lua, LUA_MASKCOUNT, 10000);
 
   lua_newtable(L);
-  for (auto [name, fn] : {std::pair{"bind", &l_bind}, std::pair{"summon", &l_summon}, std::pair{"front", &l_front},
-                          std::pair{"apps", &l_apps}, std::pair{"windows", &l_windows},
-                          std::pair{"focused", &l_focused}, std::pair{"screens", &l_screens}}) {
+  for (auto [name, fn] :
+       {std::pair{"bind", &l_bind}, std::pair{"on", &l_on}, std::pair{"summon", &l_summon}, std::pair{"run", &l_run},
+        std::pair{"front", &l_front}, std::pair{"apps", &l_apps}, std::pair{"windows", &l_windows},
+        std::pair{"focused", &l_focused}, std::pair{"screens", &l_screens}, std::pair{"pointer", &l_pointer},
+        std::pair{"store", &l_store}}) {
     lua_pushlightuserdata(L, s);
     lua_pushcclosure(L, fn, 1);
     lua_setfield(L, -2, name);
@@ -473,26 +565,43 @@ std::expected<std::vector<Binding>, std::string> Runtime::load(const std::string
   if (status != LUA_OK) return std::unexpected(pop_error(L));
 
   generation_ = next->generation;
-  auto bindings = std::move(next->bindings);
+  Config config{std::move(next->bindings), std::move(next->hooks)};
   next->bindings.clear();
+  next->hooks.clear();
   lua_ = std::move(next);
-  return bindings;
+  return config;
 }
 
 std::expected<std::vector<Command>, std::string> Runtime::call(LuaFunction function, const World& world,
-                                                               std::chrono::milliseconds limit) {
+                                                               std::chrono::milliseconds limit,
+                                                               std::optional<WindowId> window,
+                                                               const std::optional<Gone>& gone) {
   if (!lua_ || function.generation != lua_->generation) return {};
+  // A window that has gone is read against what was known of it then: its
+  // home and its app are no longer in `world`.
+  World last_seen;
+  if (gone) {
+    if (gone->app) last_seen.apps = {*gone->app};
+    if (gone->home) last_seen.homes = {{gone->window.id, *gone->home}};
+  }
+  const Window* about = gone ? &gone->window : nullptr;
+  if (window && !gone) {
+    auto it = std::ranges::find(world.windows, *window, &Window::id);
+    if (it == world.windows.end()) return {};  // it closed before the call
+    about = &*it;
+  }
   lua_State* L = lua_->state.get();
   std::vector<Command> commands;
   int status = LUA_OK;
   {
     Running running(*lua_, world, limit,
-                    std::format("a function bound to a key ran longer than {} ms and was stopped", limit.count()));
+                    std::format("a Lua function ran longer than {} ms and was stopped", limit.count()));
     lua_->commands = &commands;
     lua_getfield(L, LUA_REGISTRYINDEX, kFunctionsKey);
     lua_rawgeti(L, -1, function.index);
     lua_remove(L, -2);
-    status = lua_pcall(L, 0, 0, 0);
+    if (about) push_window(L, gone ? last_seen : world, *about);
+    status = lua_pcall(L, about ? 1 : 0, 0, 0);
     lua_->commands = nullptr;
   }
   if (status != LUA_OK) return std::unexpected(pop_error(L));

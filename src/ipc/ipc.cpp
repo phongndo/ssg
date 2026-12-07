@@ -299,7 +299,15 @@ std::expected<std::unique_ptr<Server>, std::string> Server::start(const std::str
     close(fd);
     return std::unexpected(std::format("ssg is already running; it listens on {}", path));
   }
-  unlink(path.c_str());
+  // What is left there is a stale socket from a daemon that stopped: remove
+  // it. Anything else at the path is not ssg's to delete.
+  struct stat st{};
+  if (lstat(path.c_str(), &st) == 0) {
+    if (!S_ISSOCK(st.st_mode)) {
+      return std::unexpected(std::format("{} exists and is not a socket; ssg will not replace it", path));
+    }
+    unlink(path.c_str());
+  }
 
   auto impl = std::make_unique<Impl>();
   impl->path = path;

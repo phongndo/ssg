@@ -29,6 +29,12 @@ struct MethodInfo {
   std::string_view summary;
   // The parameter a CLI argument without "key=" sets, if any.
   std::string_view positional;
+  // Valid parameters, for help text and tests.
+  std::string_view example = "{}";
+  // The parameters that are numbers, and those that are true or false,
+  // separated by spaces; the CLI sends every other parameter as a string.
+  std::string_view numbers = "";
+  std::string_view flags = "";
 };
 
 // Every method, in the order `ssg help` lists them.

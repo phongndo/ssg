@@ -1,6 +1,7 @@
 #include "proto/proto.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <glaze/glaze.hpp>
 #include <map>
@@ -27,13 +28,20 @@ struct WriteOpts : glz::opts {
 };
 
 constexpr MethodInfo kMethods[] = {
-    {"summon", "Bring an app to the front, launching it if needed: app=<bundle id> [path=<.app>]", "app"},
+    {"summon", "Bring an app to the front with a window, launching it if needed: app=<bundle id> [launch=false]", "app",
+     R"({"app":"md.obsidian"})", "", "launch"},
     {"focus.previous", "Bring back the app that was in front before this one", ""},
-    {"wait.front", "Wait until an app is in front: app=<bundle id> [timeout_ms=2000]", "app"},
+    {"window.focus", "Raise a window and bring its app forward: id=<window id>", "id", R"({"id":42})", "id"},
+    {"window.frame", "Move and resize a window: id=<window id> x= y= w= h=, points from the screen's top left", "id",
+     R"({"id":42,"x":0,"y":25,"w":800,"h":600})", "id x y w h"},
+    {"wait.front", "Wait until an app is in front: app=<bundle id> [timeout_ms=2000]", "app",
+     R"({"app":"md.obsidian"})", "timeout_ms"},
     {"ping", "Check that the daemon answers", ""},
     {"state", "Print ssg's state as JSON", ""},
     {"reload", "Load the config again; a failed load keeps the bindings that last loaded", ""},
     {"doctor", "Check permissions, the event tap and the config", ""},
+    {"store.set", "Keep a string until ssg stops, for Lua state that survives reloads: key= value= (empty removes)",
+     "key", R"({"key":"layout","value":"{}"})"},
 };
 
 struct Envelope {
@@ -77,10 +85,16 @@ using Reader = std::expected<Command, RequestError> (*)(std::string_view);
 
 const std::map<std::string_view, Reader>& readers() {
   static const std::map<std::string_view, Reader> table = {
-      {"summon", &read_params<Summon>},        {"focus.previous", &read_params<FocusPrevious>},
-      {"wait.front", &read_params<WaitFront>}, {"ping", &read_params<Ping>},
-      {"state", &read_params<QueryState>},     {"reload", &read_params<Reload>},
+      {"summon", &read_params<Summon>},
+      {"focus.previous", &read_params<FocusPrevious>},
+      {"wait.front", &read_params<WaitFront>},
+      {"ping", &read_params<Ping>},
+      {"state", &read_params<QueryState>},
+      {"reload", &read_params<Reload>},
       {"doctor", &read_params<Doctor>},
+      {"window.focus", &read_params<WindowFocus>},
+      {"window.frame", &read_params<WindowFrame>},
+      {"store.set", &read_params<StoreSet>},
   };
   return table;
 }
@@ -88,6 +102,20 @@ const std::map<std::string_view, Reader>& readers() {
 std::optional<std::string> validate(const Command& command) {
   if (auto* c = std::get_if<Summon>(&command); c && c->app.empty()) {
     return "summon needs app, a bundle id such as md.obsidian";
+  }
+  if (auto* c = std::get_if<WindowFocus>(&command); c && c->id == 0) return "window.focus needs id, a window id";
+  if (auto* c = std::get_if<WindowFrame>(&command)) {
+    if (c->id == 0) return "window.frame needs id, a window id";
+    for (double v : {c->x, c->y, c->w, c->h}) {
+      if (!std::isfinite(v) || std::abs(v) > 100000) return "window.frame values must be finite points within 100000";
+    }
+    if (c->w < 1 || c->h < 1) return "window.frame needs a width and height of at least 1";
+  }
+  if (auto* c = std::get_if<StoreSet>(&command)) {
+    if (c->key.empty() || c->key.size() > kMaxStoreKey) {
+      return std::format("store.set needs key, at most {} bytes", kMaxStoreKey);
+    }
+    if (c->value.size() > kMaxStoreValue) return std::format("store.set value is at most {} bytes", kMaxStoreValue);
   }
   if (auto* c = std::get_if<WaitFront>(&command)) {
     if (c->app.empty()) return "wait.front needs app, a bundle id";
@@ -132,6 +160,7 @@ struct StateView {
 std::string_view phase_name(PendingSummon::Phase phase) {
   switch (phase) {
     case PendingSummon::Phase::Activating: return "activating";
+    case PendingSummon::Phase::Reopening: return "reopening";
     case PendingSummon::Phase::Forcing: return "forcing";
     case PendingSummon::Phase::Launching: return "launching";
   }
@@ -234,6 +263,15 @@ std::span<const MethodInfo> methods() {
 
 std::expected<Command, RequestError> parse_params(std::string_view method, std::string_view params) {
   auto it = readers().find(method);
+  // Methods that existed once, so an old config says what to do instead.
+  static const std::map<std::string_view, std::string_view> removed = {
+      {"mark.set", "marks are Lua now: examples/init.lua has one in four lines"},
+      {"mark.jump", "marks are Lua now: examples/init.lua has one in four lines"},
+  };
+  if (auto gone = removed.find(method); it == readers().end() && gone != removed.end()) {
+    return std::unexpected(
+        RequestError{"", kMethodNotFound, std::format("'{}' was removed; {}", method, gone->second)});
+  }
   if (it == readers().end()) {
     return std::unexpected(
         RequestError{"", kMethodNotFound, std::format("no method '{}'; `ssg help` lists them", method)});

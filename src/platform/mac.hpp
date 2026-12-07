@@ -5,6 +5,8 @@
 // thread and even while the daemon is performing an effect; the daemon queues
 // each event for its main thread.
 
+#include <dispatch/dispatch.h>
+
 #include <expected>
 #include <functional>
 #include <memory>
@@ -63,6 +65,9 @@ class Workspace {
   std::optional<Pid> front() const;
 
   void activate(Pid pid);
+  // Asks a running app to show a window and come forward, as a click on its
+  // Dock icon does.
+  void reopen(Pid pid);
   // SkyLight's front-process call. False if it is unavailable or refused.
   bool force_front(Pid pid);
   void launch(const AppRef& app);
@@ -79,6 +84,9 @@ class Workspace {
 // itself. Reports WindowsListed, WindowUpdated, WindowFocused and
 // ScreensChanged; screens once at start and again when displays or the Space
 // change. Main thread only.
+// The attributes for ssg's serial queues: see windows.mm.
+dispatch_queue_attr_t serial_queue();
+
 class Windows {
  public:
   static std::unique_ptr<Windows> start(Post post);
@@ -88,6 +96,16 @@ class Windows {
   // Starts or stops following an app's windows. Watching twice is harmless.
   void watch(Pid pid);
   void unwatch(Pid pid);
+
+  // Sets a window's frame on its app's queue and posts a WindowFramed for the
+  // call. Calls with no work (the frame already matches) skip the
+  // Accessibility write; a call a later one for the window replaced answers
+  // "replaced" without running. A call still queued when its app quits is
+  // never answered: the reducer's deadline and AppTerminated cover it.
+  void set_frame(Pid pid, WindowId id, Rect target, std::uint64_t seq);
+  // Raises a window within its app, makes it the app's main window and posts
+  // a WindowRaised, with the same exception as set_frame.
+  void raise(Pid pid, WindowId id, std::uint64_t seq);
 
   struct Impl;
 

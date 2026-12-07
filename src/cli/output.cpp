@@ -29,6 +29,12 @@ void print_result(std::string_view method, const std::string& result) {
     } else {
       std::println("{} in front in {:.1f} ms (via {})", text(v, "app"), number(v, "latency_ms"), text(v, "via"));
     }
+  } else if (method == "window.focus") {
+    std::println("{} in front in {:.1f} ms (via {})", text(v, "app"), number(v, "latency_ms"), text(v, "via"));
+  } else if (method == "window.frame") {
+    auto& f = v["frame"];
+    std::println("window {} at {},{} {}x{} in {:.1f} ms (via {})", number(v, "id"), number(f, "x"), number(f, "y"),
+                 number(f, "w"), number(f, "h"), number(v, "latency_ms"), text(v, "via"));
   } else if (method == "wait.front") {
     std::println("{} in front after {:.1f} ms", text(v, "app"), number(v, "latency_ms"));
   } else if (method == "reload") {
@@ -41,6 +47,7 @@ void print_result(std::string_view method, const std::string& result) {
     line(caps["event_tap"].get<bool>(), "keyboard event tap running");
     line(!caps["secure_input"].get<bool>(), "Secure Input off");
     line(caps["skylight_front"].get<bool>(), "SkyLight front-process fallback available");
+    line(caps.contains("spaces") && caps["spaces"].get<bool>(), "SkyLight says which Desktop each window is on");
     line(caps["under_launchd"].get<bool>(),
          std::format("own permissions (running under {})", text(caps, "permission_owner")));
     auto& cfg = v["config"];

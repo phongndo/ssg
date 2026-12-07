@@ -95,6 +95,7 @@ Measured on macOS 27 (M-series, December 2026):
 | List an app's windows | 4–31 ms |
 | Move a window | ~1 ms |
 | Resize a window | 4–47 ms (Terminal 4–8, TextEdit 6–12, Finder 16–47) |
+| `window.frame`, request to settled frame | move 1.6 ms, resize 18–26 ms (TextEdit) |
 
 - **Each app has its own queue.** An Accessibility call blocks until the app
   answers, so every call for an app runs on that app's serial queue, with a
@@ -107,6 +108,16 @@ Measured on macOS 27 (M-series, December 2026):
   time, so a drag costs a read or two. Opening or closing a window lists the
   app again, as does a Space change. Lua and `ssg state` read the cache and
   never query macOS.
+- **The cache is checked against macOS.** A notification can be lost (an app
+  busy when it changed, the Mac asleep), so every app is listed again each
+  60 s and when the Mac wakes. A listing replaces what ssg knew of that app's
+  windows, so a lost notification lasts until the next one.
+- **An app that quits stays gone.** NSWorkspace reports quits, but its
+  notifications can arrive out of order: an activation handled after the
+  quit once brought Messages back as a dead pid, so every summon of it tried
+  to bring forward a process that no longer existed. ssg also watches each
+  app's process for its exit through the kernel (a dispatch source), and
+  checks that the process still lives when it starts following an app.
 - **Windows are plain data in the core.** `WindowsListed` replaces an app's
   windows, `WindowUpdated` one window, `WindowFocused` an app's focused window.
   Events can arrive after the window closed or the app quit; the reducer
@@ -120,13 +131,124 @@ Measured on macOS 27 (M-series, December 2026):
   ordinary windows, so layouts can skip
   dialogs and panels. A window closed to the background (Spotify's, after
   Cmd-W) is not offered by the Accessibility API, so ssg does not list it.
-- **Setting frames (next).** Apps round sizes: Terminal snaps to its character
-  grid, so a request for 700 x 500 lands at 699 x 499. A frame command will
-  skip a frame the window already has, accept whatever frame the app settles
-  on, and never retry. Resizes cost far more than moves, so a layout moves
-  only the windows whose frames change, each app on its own queue.
+- **Setting frames.** `window.frame` takes a target in whole points (Lua's
+  fractions are rounded, or "already there" would never match) and replies
+  with the frame the app settled on: Terminal snaps to its character grid,
+  so 700 x 500 may land at 699 x 499. It never retries.
+  - **Skip what matches.** A window already at the target gets no
+    Accessibility call (`via "none"`). On the app's queue, size is set only
+    if it differs (it is the slow call) and position only if it differs.
+    Size goes first, so a growing window does not stick out past the screen,
+    and once more after the move if the app clamped it.
+  - **The latest target wins.** A new target for a window replaces the one
+    in flight: the old request is answered `superseded`, and its queued set
+    is dropped unrun. A request for the target already in flight joins it.
+  - **Every request resolves.** The platform answers a set with one
+    `WindowFramed`, run, refused or dropped, except a set still queued when
+    its app quits. The reducer ends a request when its window closes or its
+    app quits, and at a 3 s deadline, so a hung app yields an error, not a
+    wait. A frozen app costs only its own queue.
+  - **Chromium and Electron apps animate resizes** while their
+    `AXEnhancedUserInterface` flag is on (VoiceOver and some tools set it):
+    Helium and Spotify took ~90 ms to show a resize instead of ~9. A set
+    reads the flag (one call), turns it off around the set, and turns it
+    back on. With the flag on, a Helium resize through `ssg window.frame`
+    showed on screen in 25 ms, against 106 ms without this.
+  - **Refused up front:** minimized and full-screen windows, unknown ids,
+    sizes under one point, and values that are not finite or beyond 100000.
+- **Hooks: `ssg.on("window.created", fn)`.** The reducer calls `fn(window)`
+  for each window id that appears in an app's listing, so layouts stay in
+  Lua. What counts as created:
+  - **Not what was open at start.** The first listing of each app running
+    when ssg started is what was already open; it runs no hook, so a restart
+    or update moves nothing.
+  - **Apps launched later count from their first window,** and a window that
+    closes and returns (Spotify reopened) counts again.
+  - **The call carries the window id;** if the window is gone when the Lua
+    job runs, the function is not called.
+  - **Desktops.** SkyLight says which Desktop (Space) each window is on and
+    which one each display shows (`SLSCopySpacesForWindows`,
+    `SLSManagedDisplayGetCurrentSpace`). These are read-only calls that work
+    with SIP on. They are looked up with `dlsym` at start, and doctor reports
+    them. A window an app stops listing but that the window server still has
+    on a Desktop not showing is *elsewhere*: the reducer keeps it, and its
+    home, out of `ssg.windows()` until it is listed again, so switching
+    Desktops should be neither a close nor a create (not yet checked with a
+    recording). Unverified too: whether the first visit to a Desktop after
+    ssg starts reports its windows as created. A window with no Desktop, or
+    one the window server no longer has, has closed.
+  - **Desktop switches.** macOS does not post its Desktop-changed
+    notification to ssg (a recording showed none arrive). But a switch
+    activates some app, so on each activation ssg asks SkyLight which
+    Desktops show, and lists windows again if that changed.
+- **More hooks.** `window.closed` gets the window as last seen, with its
+  home and its app's bundle id and hidden state: the reducer captures them
+  before it forgets the window, and before it forgets the app when the app
+  quit. The hooks one event runs share one copy of the world, so an app
+  quitting with many windows copies the store once, not once per window; `window.state` fires when a window is
+  minimized or restored, enters or leaves full screen, moves to another
+  Desktop, or its app hides or shows (NSWorkspace hide and unhide).
+- **`store.set` keeps strings across reloads.** A reload starts a fresh Lua
+  state, so Lua that must remember things, such as each Desktop's layout,
+  saves a string under a key and reads it with `ssg.store(key)`. The store
+  holds at most 64 keys of 256 KiB, lives in the reducer's state, and ends
+  with the daemon.
+  - Measured filling new windows with the example config: Finder and
+    Messages filled before the first 10 ms poll saw them, Helium in 20 ms,
+    a reopened Spotify in 54 ms, and none moved itself back afterwards.
+- **Homes and `ssg.on("window.changed", fn)`.** A window's home is where ssg
+  last put it, or where it was when ssg first saw it; Lua reads it as
+  `w.home`. Snap-back, floating and which apps float are policy, in Lua; the
+  reducer only reports that you moved a window:
+  - **Only mouse drags count.** The event tap reports the left button going
+    down and up, and whether the pointer travelled more than 4 points in
+    between; it passes the events on untouched. A window that moves away
+    from home while the button is down is dragged. One that moves while ssg
+    sets its frame, or with no button down (the app moved itself, or a key
+    did), is not, and neither is one that moves after a click, such as the
+    zoom button.
+  - **At the release, at once,** the hook runs once for each window dragged
+    away from home, as yabai does: no timer. An app reports a move after it
+    makes it, so a quick flick can be reported after the release; a move
+    within 250 ms of a release that ended a drag counts too, and runs the
+    hook when it arrives.
+  - **A set that lands moves home,** to the frame the app settled on, so
+    snapping a window with a key makes that its new home.
+  - Measured with TextEdit: a dragged window was back home 24-25 ms after the
+    release, a resized one 15-20 ms, timed by polling `ssg state` (a few ms
+    per poll included).
+- **Failures from keys and hooks are logged.** A command with no client to
+  answer logs its failure code and message (ids, never titles); a superseded
+  request is not a failure.
+- **Focusing a window** raises it within its app (`AXRaise`, `AXMain`), and
+  once the raise lands, summons the app without launching it. A raise the
+  app refuses, or that takes longer than 1.5 s, fails the request. A newer
+  `window.focus` or summon supersedes it: intents resolve in the order you
+  gave them, not the order apps answer. The summon brings forward the
+  process that owns the window, not another running copy of the same app.
+- **Against yabai,** on the same floating TextEdit window, timing the whole
+  command from the shell (December 2026, 30 runs): move p50 5.7 ms (yabai
+  10.0); move and resize p50 8.2 ms (yabai 16.4, two commands). Both make
+  the same Accessibility calls; ssg saves a process per step and skips
+  unchanged calls. Physical footprint: ssg 5.3 MB, yabai 9.1 MB just
+  started, with no windows managed.
 
 ### Summon
+
+`summon` does what clicking an app in the Dock does, and confirms it:
+
+- **Shows a window, activates, or does nothing.** An app with a window
+  showing is activated. An app that runs with none showing (closed to the
+  background, like Spotify, Messages or Discord after Cmd-W, or all
+  minimized) is reopened through LaunchServices, which sends the Dock's
+  reopen event; activating alone would change only the menu bar. An app in
+  front counts as "already in front" only if it shows a window.
+- **Launches what is not running,** unless the request says `launch = false`;
+  then it fails with `not_running`.
+- **Replies when it worked:** when the app becomes active, or, for an app
+  already in front, when its window shows. Measured: reopening Spotify takes
+  23–34 ms; Messages takes ~360 ms to rebuild its window.
+
 
 Summon brings an app to the front, as Cmd-Tab does, or launches it.
 
@@ -168,9 +290,16 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
 - Unit tests cover chord parsing, the reducer (each summon path, deadlines,
   supersession, reload, Lua bindings), the protocol, the Lua runtime (bound
   functions, errors, time limits, reloads) and the socket.
+- **Invariants are code.** `violation(state)` (src/core/reduce.hpp) checks
+  that no app is listed twice, the front app leads the recency order, each
+  window belongs to one running app, and every pending summon, frame, focus,
+  home and drag names something that exists. The daemon checks it after
+  every event: a broken invariant is logged once, with the event that broke
+  it, and stops a debug build.
 - A property test runs 300 random sequences of launches, quits, activations,
-  deadlines and requests. It checks that every request gets exactly one reply,
-  the app list has no duplicates, and the front app comes first.
+  window listings and moves, pointer presses, platform answers, deadlines and
+  requests. It checks the invariants after every step, that every request
+  gets exactly one reply, and that nothing is left pending.
 - The tests run under AddressSanitizer and UndefinedBehaviorSanitizer (the
   `asan` preset) on macOS and Linux, and under ThreadSanitizer (`tsan`).
 - Replies never echo a client's raw bytes. Error messages quote at most a
@@ -179,12 +308,11 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
 
 ## Roadmap
 
-v0.1 replaces the app-switching half of a yabai + skhd setup: summon,
-previous-app, keys bound to Lua functions, a live view of windows and
-screens, bench and doctor. Next, in order:
+v0.1 replaces a yabai + skhd setup for app switching and window placement:
+summon, previous-app, window focus and frames, keys bound to Lua functions
+(snapping is written in Lua, in examples/init.lua), a live view of windows
+and screens, bench and doctor. Next, in order:
 
-- **Window commands.** Focus a window and set its frame, from keys, Lua, the
-  CLI and IPC, through one command table. Then snapping, written in Lua.
 - **Setups as scripts.** A Lua function that arranges a task, such as a reader
   on the left and notes on the right, bound to a key or run from the CLI.
 - **An agent skill.** A skill file, like Rex's, that teaches agents ssg's CLI

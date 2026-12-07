@@ -12,9 +12,14 @@
 #include "platform/mac.hpp"
 
 namespace ssg::platform {
+namespace {
+// A press and release closer than this, in points, is a click, not a drag.
+constexpr double kClickSlop = 4;
+}  // namespace
 
 struct HotkeyTap::Impl {
   bool listen_only = false;
+  CGPoint pressed_at{};  // where the left button last went down
   Post post;
   CFMachPortRef port = nullptr;
   CFRunLoopRef loop = nullptr;
@@ -50,6 +55,19 @@ struct HotkeyTap::Impl {
                                  : "macOS turned the event tap off for user input; turned it back on");
       return event;
     }
+    // The left button: ssg only notes it, to tell a drag from other moves,
+    // and a drag from a click by how far the pointer went.
+    if (type == kCGEventLeftMouseDown) {
+      self->pressed_at = CGEventGetLocation(event);
+      self->post(PointerChanged{true, false, now(), self->pressed_at.x, self->pressed_at.y});
+      return event;
+    }
+    if (type == kCGEventLeftMouseUp) {
+      CGPoint p = CGEventGetLocation(event);
+      double dx = p.x - self->pressed_at.x, dy = p.y - self->pressed_at.y;
+      self->post(PointerChanged{false, dx * dx + dy * dy > kClickSlop * kClickSlop, now(), p.x, p.y});
+      return event;
+    }
     if (type != kCGEventKeyDown) return event;
 
     Chord chord{static_cast<std::uint16_t>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)),
@@ -63,8 +81,10 @@ struct HotkeyTap::Impl {
 
   void run(std::promise<std::string> started) {
     CGEventTapOptions options = listen_only ? kCGEventTapOptionListenOnly : kCGEventTapOptionDefault;
-    port = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, options, CGEventMaskBit(kCGEventKeyDown),
-                            &Impl::callback, this);
+    port = CGEventTapCreate(
+        kCGSessionEventTap, kCGHeadInsertEventTap, options,
+        CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventLeftMouseUp),
+        &Impl::callback, this);
     if (!port) {
       started.set_value("macOS refused the keyboard event tap; hotkeys start once ssg has Accessibility");
       return;

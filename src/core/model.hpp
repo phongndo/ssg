@@ -4,11 +4,15 @@
 // that change that state, and the effects it asks the platform to perform.
 // Nothing here touches macOS, JSON or the clock; every event carries its time.
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -35,6 +39,7 @@ struct AppRef {
 struct RunningApp {
   Pid pid = 0;
   AppRef app;
+  bool hidden = false;  // hidden with Cmd-H: its windows are out of sight
 };
 
 // A rectangle in points, in global coordinates with the origin at the top
@@ -59,6 +64,9 @@ struct Window {
   bool standard = true;  // an ordinary window, not a dialog, panel or sheet
   bool minimized = false;
   bool fullscreen = false;
+  // The Desktop (Space) it is on: 0 if it is on none, on every one, or ssg
+  // cannot tell (`ssg doctor` says whether it can).
+  std::uint64_t space = 0;
 
   friend bool operator==(const Window&, const Window&) = default;
 };
@@ -66,8 +74,9 @@ struct Window {
 struct Screen {
   std::uint32_t id = 0;  // CGDirectDisplayID
   std::string name;
-  Rect frame;    // the whole display
-  Rect visible;  // without the menu bar and the Dock
+  Rect frame;               // the whole display
+  Rect visible;             // without the menu bar and the Dock
+  std::uint64_t space = 0;  // the Desktop it shows, 0 if unknown
 
   friend bool operator==(const Screen&, const Screen&) = default;
 };
@@ -78,13 +87,31 @@ inline constexpr std::size_t kMaxWindowsPerApp = 256;
 // ---------------------------------------------------------------------------
 // Commands: one vocabulary for key bindings, Lua and IPC.
 
-// Bring an app to the front: activate it if it runs, otherwise launch it.
+// Bring an app to the front with a window showing, as clicking it in the
+// Dock does: activate it if it shows a window, reopen it if it runs without
+// one (closed to the background, or all minimized), launch it if it does not
+// run, unless `launch` is false.
 struct Summon {
   std::string app;   // bundle id
   std::string path;  // optional: the bundle to launch
+  bool launch = true;
 };
 // Bring back the most recently active app other than the front one.
 struct FocusPrevious {};
+// Focus a window: raise it and bring its app forward.
+struct WindowFocus {
+  WindowId id = 0;
+};
+// Move and resize a window. Values are rounded to whole points; the app may
+// round further (Terminal snaps to its character grid), and its frame is the
+// one ssg reports.
+struct WindowFrame {
+  WindowId id = 0;
+  double x = 0;
+  double y = 0;
+  double w = 0;
+  double h = 0;
+};
 // Reply once an app is in front, or after a timeout. For scripts and bench.
 struct WaitFront {
   std::string app;
@@ -94,8 +121,28 @@ struct Ping {};
 struct QueryState {};
 struct Reload {};
 struct Doctor {};
+// Keep a string under a key until ssg stops, so Lua state such as a layout
+// survives `ssg reload`. An empty value removes the key.
+struct StoreSet {
+  std::string key;
+  std::string value;
+};
 
-using Command = std::variant<Summon, FocusPrevious, WaitFront, Ping, QueryState, Reload, Doctor>;
+using Command = std::variant<Summon, FocusPrevious, WindowFocus, WindowFrame, WaitFront, Ping, QueryState, Reload,
+                             Doctor, StoreSet>;
+
+// Each command's method name, in the variant's order.
+inline constexpr std::array<std::string_view, std::variant_size_v<Command>> kMethodNames = {
+    "summon", "focus.previous", "window.focus", "window.frame", "wait.front",
+    "ping",   "state",          "reload",       "doctor",       "store.set"};
+
+inline constexpr std::size_t kMaxStoreKeys = 64;
+inline constexpr std::size_t kMaxStoreKey = 64;
+inline constexpr std::size_t kMaxStoreValue = std::size_t{256} << 10;
+
+// Whether a key or a Lua function may run a command: not those that only
+// answer a client.
+bool keyable(const Command& command);
 
 // The method name a command has in IPC and Lua.
 std::string_view method_name(const Command& command);
@@ -119,6 +166,29 @@ struct Binding {
   std::string source;  // "init.lua:12"
 };
 
+// A Lua function the config asked to run when something happens:
+//   "window.created"  a window opened while ssg runs. Windows that were open
+//                     when ssg started do not count, so a restart moves
+//                     nothing.
+//   "window.closed"   a window closed, or its app quit. The window is passed
+//                     as it was last seen. A window on another Desktop has
+//                     not closed.
+//   "window.state"    a window was minimized or restored, entered or left
+//                     full screen, moved to another Desktop, or its app was
+//                     hidden or shown.
+//   "window.changed"  you moved or resized a window with the mouse and let
+//                     go. Changes ssg made, and changes an app or a keyboard
+//                     shortcut made, do not count.
+struct Hook {
+  std::string event;
+  LuaFunction function;
+  std::string source;
+};
+inline constexpr std::string_view kWindowCreated = "window.created";
+inline constexpr std::string_view kWindowChanged = "window.changed";
+inline constexpr std::string_view kWindowClosed = "window.closed";
+inline constexpr std::string_view kWindowState = "window.state";
+
 // ---------------------------------------------------------------------------
 // State.
 
@@ -127,6 +197,7 @@ struct Capabilities {
   bool event_tap = false;       // the hotkey tap exists
   bool secure_input = false;    // macOS is hiding key presses from taps
   bool skylight_front = false;  // the private fallback for bringing apps forward
+  bool spaces = false;          // SkyLight says which Desktop each window is on
   bool under_launchd = false;   // permissions are ssg's own, not a terminal's
   // The app whose privacy grants ssg runs under: ssg itself under launchd,
   // otherwise the terminal that started it.
@@ -150,10 +221,12 @@ struct ReplyTo {
 
 // A summon in flight. Its phase is a small state machine:
 //   Activating --deadline--> Forcing --deadline--> failed
+//   Reopening  --deadline--> Forcing --deadline--> failed
 //   Launching  --deadline--> failed
-// and any phase ends when the app becomes active.
+// and any phase ends when the app becomes active, or, for an app already in
+// front, when a window of its shows.
 struct PendingSummon {
-  enum class Phase { Activating, Forcing, Launching };
+  enum class Phase { Activating, Reopening, Forcing, Launching };
 
   std::optional<ReplyTo> reply;
   AppRef app;
@@ -165,6 +238,24 @@ struct PendingSummon {
 
 // More wait.front requests than this at once are refused as busy.
 inline constexpr std::size_t kMaxWaits = 1024;
+
+// A window frame being set. The platform answers each MoveWindow with exactly
+// one WindowFramed, so this always resolves: on that answer, at its deadline,
+// or when the window goes away.
+struct PendingFrame {
+  Rect target;
+  std::optional<ReplyTo> reply;
+  std::uint64_t seq = 0;  // the MoveWindow it waits for; also its deadline
+  Time started{};
+};
+
+// A window.focus in flight: the raise comes first, then its app is summoned.
+struct PendingFocus {
+  WindowId id = 0;
+  std::optional<ReplyTo> reply;
+  std::uint64_t seq = 0;  // the RaiseWindow it waits for; also its deadline
+  Time started{};
+};
 
 struct PendingWait {
   ReplyTo reply;
@@ -181,16 +272,44 @@ struct State {
   // far as tested), grouped by app. ssg keeps them current from
   // notifications and never asks macOS on demand.
   std::vector<Window> windows;
+  // Windows on a Desktop that is not showing, as last seen: macOS does not
+  // report them, but they have not closed. They come back without
+  // window.created and keep their homes.
+  std::map<WindowId, Window> elsewhere;
   // Each app's focused window.
   std::map<Pid, WindowId> focused;
   std::vector<Screen> screens;  // the main display first
+  // Apps running when ssg started whose windows ssg has not listed yet: their
+  // first listing is what was already open, not windows being created.
+  std::set<Pid> unlisted;
   std::vector<Binding> bindings;
+  std::vector<Hook> hooks;
   ConfigStatus config;
   Capabilities caps;
   // The latest summon wins, so at most one is in flight.
   std::optional<PendingSummon> summon;
   std::vector<PendingWait> waits;  // at most kMaxWaits
-  std::vector<ReplyTo> reloads;
+  std::map<WindowId, PendingFrame> framing;
+  std::optional<PendingFocus> focusing;
+  // Where each window belongs: the frame ssg last put it at, or where it was
+  // when ssg first saw it. A window dragged away can be sent back here.
+  std::map<WindowId, Rect> homes;
+  // Whether the left mouse button is down, from the event tap.
+  bool pointer_down = false;
+  // Windows the mouse moved or resized away from home since the button last
+  // went down. window.changed runs for each once.
+  std::set<WindowId> dragged;
+  // When the button last came up after the pointer travelled: an app can
+  // report a move it made during the drag a little after the release.
+  std::optional<Time> released;
+  // Where the left button last came up, in global points.
+  double pointer_x = 0;
+  double pointer_y = 0;
+  // Strings Lua keeps across reloads (store.set).
+  std::map<std::string, std::string> store;
+  // One entry per config load in flight, oldest first: who asked for it, if
+  // anyone. Loads finish in order, so each result answers the front entry.
+  std::deque<std::optional<ReplyTo>> reloads;
   std::uint64_t next_deadline = 1;
 };
 
@@ -207,7 +326,7 @@ struct Failure {
 struct Summoned {
   std::string app;
   Pid pid = 0;
-  std::string via;  // "activate", "skylight", "launch" or "none" when already in front
+  std::string via;  // "activate", "reopen", "skylight", "launch" or "none" when already in front
   double latency_ms = 0;
 };
 struct Fronted {
@@ -215,8 +334,17 @@ struct Fronted {
   Pid pid = 0;
   double latency_ms = 0;
 };
+struct Framed {
+  WindowId id = 0;
+  Rect frame;       // where the window ended up
+  std::string via;  // "set", or "none" when it was there already
+  double latency_ms = 0;
+};
 struct Reloaded {
   std::size_t bindings = 0;
+};
+struct Stored {
+  std::string key;
 };
 struct Snapshot {
   State state;
@@ -227,7 +355,7 @@ struct DoctorReport {
   std::vector<std::string> findings;  // empty when nothing needs attention
 };
 
-using Response = std::variant<Pong, Failure, Summoned, Fronted, Reloaded, Snapshot, DoctorReport>;
+using Response = std::variant<Pong, Failure, Summoned, Fronted, Framed, Reloaded, Snapshot, DoctorReport, Stored>;
 
 // ---------------------------------------------------------------------------
 // Events: facts the platform reports.
@@ -264,6 +392,9 @@ struct WindowsListed {
   std::vector<Window> windows;
   std::optional<WindowId> focused;
   Time at{};
+  // Windows the app had that macOS no longer reports because they are on a
+  // Desktop that is not showing. Any other window missing has closed.
+  std::vector<WindowId> elsewhere = {};
 };
 // One window moved, resized, was retitled, minimized or restored.
 struct WindowUpdated {
@@ -272,7 +403,33 @@ struct WindowUpdated {
 };
 struct WindowFocused {
   Pid pid = 0;
+  WindowId id = 0;  // 0: the app confirmed it has no focused window
+  Time at{};
+};
+// The answer to one RaiseWindow.
+struct WindowRaised {
   WindowId id = 0;
+  std::uint64_t seq = 0;
+  std::string error;  // empty on success
+  Time at{};
+};
+// The left mouse button went down or up.
+struct PointerChanged {
+  bool down = false;
+  // On release: whether the pointer travelled while the button was down, so
+  // a drag, not a click.
+  bool travelled = false;
+  Time at{};
+  // Where the pointer was, in global points.
+  double x = 0;
+  double y = 0;
+};
+// The answer to one MoveWindow: the window as it ended up, or why not.
+struct WindowFramed {
+  WindowId id = 0;
+  std::uint64_t seq = 0;
+  std::optional<Window> window;
+  std::string error;  // empty on success
   Time at{};
 };
 struct ScreensChanged {
@@ -297,6 +454,7 @@ struct ScriptCommand {
 };
 struct ConfigLoaded {
   std::vector<Binding> bindings;
+  std::vector<Hook> hooks;
   Time at{};
 };
 struct ConfigFailed {
@@ -311,10 +469,30 @@ struct CapabilitiesChanged {
   Capabilities caps;
   Time at{};
 };
+// An app was hidden (Cmd-H) or shown again.
+struct AppHidden {
+  Pid pid = 0;
+  bool hidden = false;
+  Time at{};
+};
 
 using Event = std::variant<Started, KeyDown, AppLaunched, AppTerminated, AppActivated, WindowsListed, WindowUpdated,
-                           WindowFocused, ScreensChanged, LaunchFailed, RequestReceived, ScriptCommand, ConfigLoaded,
-                           ConfigFailed, DeadlineFired, CapabilitiesChanged>;
+                           WindowFocused, WindowFramed, WindowRaised, PointerChanged, ScreensChanged, LaunchFailed,
+                           RequestReceived, ScriptCommand, ConfigLoaded, ConfigFailed, DeadlineFired,
+                           CapabilitiesChanged, AppHidden>;
+
+// Each event type's name, in the variant's order: for logs and recordings.
+inline constexpr std::array<std::string_view, std::variant_size_v<Event>> kEventNames = {
+    "Started",        "KeyDown",        "AppLaunched",   "AppTerminated",       "AppActivated",
+    "WindowsListed",  "WindowUpdated",  "WindowFocused", "WindowFramed",        "WindowRaised",
+    "PointerChanged", "ScreensChanged", "LaunchFailed",  "RequestReceived",     "ScriptCommand",
+    "ConfigLoaded",   "ConfigFailed",   "DeadlineFired", "CapabilitiesChanged", "AppHidden",
+};
+
+// An event's type name, such as "WindowsListed": for logs and recordings.
+std::string_view event_name(const Event& event);
+// The names of all event types, in the variant's order.
+std::span<const std::string_view> event_names();
 
 // ---------------------------------------------------------------------------
 // Effects: work the platform performs. Results come back as events.
@@ -323,12 +501,33 @@ using Event = std::variant<Started, KeyDown, AppLaunched, AppTerminated, AppActi
 struct Activate {
   Pid pid = 0;
 };
+// Ask an app to show a window and come forward, as a click on its Dock icon
+// does: for an app that runs with no window showing.
+struct Reopen {
+  Pid pid = 0;
+};
 // Bring an app forward through SkyLight, when public activation did not.
 struct ForceFront {
   Pid pid = 0;
 };
 struct Launch {
   AppRef app;
+};
+// Set a window's frame. The platform skips the position or size call when it
+// already matches, drops a set a later one for the same window replaced, and
+// answers each with one WindowFramed.
+struct MoveWindow {
+  Pid pid = 0;
+  WindowId id = 0;
+  Rect target;
+  std::uint64_t seq = 0;
+};
+// Raise a window within its app and make it the app's main window.
+// Answered by exactly one WindowRaised, unless the app goes away first.
+struct RaiseWindow {
+  Pid pid = 0;
+  WindowId id = 0;
+  std::uint64_t seq = 0;
 };
 // Start or stop following an app's windows.
 struct WatchWindows {
@@ -345,10 +544,22 @@ struct StartDeadline {
 struct LoadConfig {
   std::string path;
 };
-// Call a Lua function bound to a key. Commands it issues come back as
-// ScriptCommand events.
+// A window that has gone, as last seen: for window.closed, whose functions
+// read the window as they would any other.
+struct Gone {
+  Window window;
+  std::optional<Rect> home;
+  std::optional<RunningApp> app;  // its app's bundle id and hidden state
+};
+// Call a Lua function bound to a key or a hook. Commands it issues come back
+// as ScriptCommand events.
 struct CallLua {
   LuaFunction function;
+  // For a hook: the window it is about, passed to the function. The call is
+  // skipped if the window has gone by the time it runs.
+  std::optional<WindowId> window;
+  // For window.closed: the window as it was last seen, passed instead.
+  std::optional<Gone> gone = std::nullopt;
 };
 struct Reply {
   ReplyTo to;
@@ -360,7 +571,12 @@ struct Log {
   std::string message;
 };
 
-using Effect = std::variant<Activate, ForceFront, Launch, WatchWindows, UnwatchWindows, StartDeadline, LoadConfig,
-                            CallLua, Reply, Log>;
+using Effect = std::variant<Activate, Reopen, ForceFront, Launch, MoveWindow, RaiseWindow, WatchWindows, UnwatchWindows,
+                            StartDeadline, LoadConfig, CallLua, Reply, Log>;
+
+// Each effect type's name, in the variant's order: for traces.
+inline constexpr std::array<std::string_view, std::variant_size_v<Effect>> kEffectNames = {
+    "Activate",       "Reopen",        "ForceFront", "Launch",  "MoveWindow", "RaiseWindow", "WatchWindows",
+    "UnwatchWindows", "StartDeadline", "LoadConfig", "CallLua", "Reply",      "Log"};
 
 }  // namespace ssg

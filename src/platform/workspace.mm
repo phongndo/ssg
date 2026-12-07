@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "platform/mac.hpp"
+#include "platform/spaces.hpp"
 
 namespace ssg::platform {
 namespace {
@@ -76,7 +77,7 @@ bool regular(NSRunningApplication* app) {
 }
 
 RunningApp running(NSRunningApplication* app) {
-  return {app.processIdentifier, {utf8(app.bundleIdentifier), utf8(app.bundleURL.path)}};
+  return {app.processIdentifier, {utf8(app.bundleIdentifier), utf8(app.bundleURL.path)}, static_cast<bool>(app.hidden)};
 }
 
 os_log_t logger() {
@@ -113,6 +114,7 @@ Capabilities probe(bool prompt) {
   caps.accessibility = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
   caps.secure_input = IsSecureEventInputEnabled();
   caps.skylight_front = set_front_process() != nullptr;
+  caps.spaces = spaces::available();
   caps.under_launchd = getppid() == 1;
   caps.permission_owner = responsible_app();
   return caps;
@@ -161,6 +163,17 @@ std::unique_ptr<Workspace> Workspace::start(Post post) {
                                               NSRunningApplication* app = app_of(note);
                                               if (app) raw->post(AppTerminated{app.processIdentifier, now()});
                                             }]);
+  for (NSNotificationName name :
+       @[ NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidUnhideApplicationNotification ]) {
+    bool hidden = [name isEqualToString:NSWorkspaceDidHideApplicationNotification];
+    impl->observers.push_back([center addObserverForName:name
+                                                  object:nil
+                                                   queue:main
+                                              usingBlock:^(NSNotification* note) {
+                                                NSRunningApplication* app = app_of(note);
+                                                if (app) raw->post(AppHidden{app.processIdentifier, hidden, now()});
+                                              }]);
+  }
   impl->observers.push_back([center addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                                 object:nil
                                                  queue:main
@@ -227,6 +240,27 @@ bool Workspace::force_front(Pid pid) {
   if (GetProcessForPID(pid, &psn) != noErr) return false;
 #pragma clang diagnostic pop
   return fn(&psn, 0, kCPSUserGenerated) == kCGErrorSuccess;
+}
+
+void Workspace::reopen(Pid pid) {
+  // Opening a running app through LaunchServices sends it the reopen event,
+  // which is what makes an app closed to the background show its window.
+  NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  NSURL* url = app.bundleURL;
+  if (!url) {
+    activate(pid);
+    return;
+  }
+  NSWorkspaceOpenConfiguration* config = [NSWorkspaceOpenConfiguration configuration];
+  config.activates = YES;
+  [NSWorkspace.sharedWorkspace openApplicationAtURL:url
+                                      configuration:config
+                                  completionHandler:^(NSRunningApplication*, NSError* error) {
+                                    if (!error) return;
+                                    std::string message =
+                                        std::format("pid {} did not reopen: {}", pid, utf8(error.localizedDescription));
+                                    on_main([message] { log(Log::Level::Error, message); });
+                                  }];
 }
 
 void Workspace::launch(const AppRef& app) {

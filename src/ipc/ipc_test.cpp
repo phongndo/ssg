@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -44,6 +45,21 @@ TEST_CASE("the server answers requests, including bad ones, and refuses a second
   server->reset();
   CHECK_FALSE(std::filesystem::exists(path));
   CHECK(ipc::Client::connect(path).error().find("not running") != std::string::npos);
+}
+
+TEST_CASE("a file at the socket path that is not a socket is left alone") {
+  std::string path = temp_socket() + ".file";
+  {
+    std::ofstream(path) << "keep me";
+  }
+  auto result = ipc::Server::start(path, {});
+  REQUIRE_FALSE(result);
+  CHECK(result.error().find("not a socket") != std::string::npos);
+  std::ifstream in(path);
+  std::string text;
+  std::getline(in, text);
+  CHECK(text == "keep me");
+  std::filesystem::remove(path);
 }
 
 TEST_CASE("an over-long socket path is refused with the limit") {

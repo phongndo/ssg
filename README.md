@@ -3,10 +3,10 @@
 A fast, headless, keyboard-driven window manager for macOS, scriptable from Lua,
 the shell and agents. It works with System Integrity Protection on.
 
-v0.1 handles switching apps: summon an app by key and return to the previous
-one. Keys can also run Lua functions, built from small primitives, so features
-such as marks live in your config. Tiling and layers come next; see
-[docs/design.md](docs/design.md).
+v0.1 switches apps and places windows: summon an app by key, return to the
+previous one, focus a window, move and resize it. Keys can run Lua functions
+built from these primitives, so features such as snapping and marks live in
+your config. Layouts and layers come next; see [docs/design.md](docs/design.md).
 
 ## Build
 
@@ -45,9 +45,14 @@ Each module keeps its tests beside its code (`*_test.cpp`) and has its own
 ssg daemon                      # runs in the foreground; Ctrl-C stops it
 ssg doctor                      # permissions, event tap, config
 ssg summon md.obsidian          # md.obsidian in front in 3.9 ms (via activate)
+ssg summon com.spotify.client   # closed to the background? reopened, as the Dock does
+ssg summon md.obsidian launch=false   # only if it is already running
 ssg focus.previous
-ssg state                       # everything ssg knows, as JSON
+ssg window.frame 4242 x=10 y=40 w=800 h=600   # window 4242 at 10,40 800x600 in 8.2 ms (via set)
+ssg window.focus 4242
+ssg state                       # everything ssg knows, as JSON; window ids are here
 ssg reload                      # after editing the config
+ssg check                       # whether the config loads, without the daemon
 ssg bench com.apple.finder md.obsidian -n 50
 ```
 
@@ -61,6 +66,7 @@ The config is `~/.config/ssg/init.lua`, or `$SSG_CONFIG` if set.
 
 ```lua
 ssg.bind("alt-o", "summon", { app = "md.obsidian" })
+ssg.bind("alt-s", "summon", { app = "com.spotify.client", launch = false })  -- never launches it
 ssg.bind("alt-q", "focus.previous")
 
 -- A key can run a Lua function. This one is a mark: alt-shift-m remembers
@@ -70,22 +76,60 @@ ssg.bind("alt-shift-m", function() mark = ssg.front() end)
 ssg.bind("alt-quote", function()
   if mark then ssg.summon(mark) end
 end)
+
+-- Put the focused window on the left half of its screen. The example config
+-- has the full version, with gaps, the right half and a zoom toggle.
+ssg.bind("alt-shift-h", function()
+  local w = ssg.focused()
+  if not w then return end
+  local v = ssg.screens()[1].visible
+  ssg.run("window.frame", { id = w.id, x = v.x, y = v.y, w = v.w / 2, h = v.h })
+end)
 ```
 
 | Lua | |
 |---|---|
 | `ssg.bind(chord, method [, params])` | bind a key to a command, such as `"summon"` |
 | `ssg.bind(chord, function)` | bind a key to a Lua function |
+| `ssg.on("window.created", function)` | call `function(window)` for each window that opens while ssg runs |
+| `ssg.on("window.changed", function)` | call `function(window)` after you drag or resize a window with the mouse and let go |
+| `ssg.on("window.closed", function)` | call `function(window)`, as last seen (with its `home`, `app` and `hidden`), when a window closes or its app quits |
+| `ssg.on("window.state", function)` | call `function(window)` when it is minimized or restored, enters or leaves full screen, changes Desktop, or its app hides or shows |
 | `ssg.front()` | the front app as `{ bundle_id, path, pid }`, or nil |
 | `ssg.apps()` | the running apps, most recently active first |
 | `ssg.summon(app)` | bring an app forward: a bundle id, or a table from `front()`/`apps()` |
-| `ssg.windows()` | windows on screen: `{ id, pid, app, title, frame, standard, minimized, fullscreen, focused }` |
+| `ssg.run(method [, params])` | run any command a key can, such as `"window.frame"` or `"window.focus"` |
+| `ssg.windows()` | windows on screen: `{ id, pid, app, title, frame, home, space, standard, minimized, fullscreen, focused, hidden }`; `home` is where ssg last put the window, `space` its Desktop |
 | `ssg.focused()` | the front app's focused window, or nil |
-| `ssg.screens()` | displays: `{ id, name, frame, visible }`, the main one first |
+| `ssg.screens()` | displays: `{ id, name, frame, visible, space }`, the main one first; `space` is the Desktop it shows |
+| `ssg.pointer()` | `{ x, y }`: where the left button last came up |
+| `ssg.store(key)` | the string kept with `ssg.run("store.set", { key = k, value = v })`, or nil; kept across reloads |
 
 Functions read apps, windows and screens as they were when the key was
 pressed. Frames are in points from the top left of the main display. Lua state, such
-as a mark, lasts until the config reloads.
+as a mark, lasts until the config reloads. Commands a function issues run after
+it returns, in order. A command from a key or a hook that fails is logged
+(`ssg-mode log`).
+
+The example config fills the screen with each new ordinary window, as yabai's
+stack layout does:
+
+```lua
+ssg.on("window.created", function(w)
+  if managed(w) then put(w, 0, 0, 1, 1) end
+end)
+```
+
+It also sends a window you drag or resize with the mouse back home when you
+let go, as yabai does, unless you float it. To keep where you drag things, set
+`snap_back = false`; to float one window, press alt-shift-space (again sends it
+home); to float an app's windows always, list its bundle id in `always_float`.
+
+```lua
+ssg.on("window.changed", function(w)
+  if snap_back and managed(w) and w.home then set_frame(w, w.home) end
+end)
+```
 
 ## Permissions
 
@@ -101,24 +145,25 @@ answers only your own user. Anything your config starts (Lua's `os.execute`,
 `io.popen`) runs with ssg's Accessibility grant, so treat `init.lua` like your
 shell profile: only you should be able to write it.
 
-## Trying it in place of skhd's app keys
+## Running it as your window manager
 
-`scripts/ssg-mode` hands the app keys (summon, previous app, a mark) between skhd
-and the dev build. It needs an skhdrc that loads those keys from
-`~/.config/skhd/apps` (`.load "apps"`).
+`scripts/ssg-mode` runs the dev build under launchd and keeps it up to date.
 
 ```sh
-ssg-mode on        # build, install to ~/.local/bin/ssg (signed), run under launchd, take the keys
-ssg-mode update    # after changing the code: rebuild and restart
-ssg-mode status    # who has the keys, plus ssg doctor
+ssg-mode on        # build, install to ~/.local/bin/ssg (signed), run under launchd
+ssg-mode update    # after changing the code: rebuild, check the config loads, restart
+ssg-mode status    # whether ssg runs, plus ssg doctor
 ssg-mode log       # follow ~/Library/Logs/ssg.log
-ssg-mode off       # stop ssg; skhd has the keys again
+ssg-mode off       # stop ssg
 ```
 
 The first `ssg-mode on` copies [examples/init.lua](examples/init.lua) to
 `~/.config/ssg/init.lua` if you have no config yet, and opens the Accessibility
 settings for you to turn ssg on. ssg is signed with your development
-certificate, so the grant survives rebuilds.
+certificate, so the grant survives rebuilds. `ssg-mode update` loads your
+config with the new build before restarting, and stops if it does not load,
+so an update never leaves you without keys. Methods that were removed say
+what replaced them: `mark.set` and `mark.jump` are a few lines of Lua now.
 
 ## License
 
