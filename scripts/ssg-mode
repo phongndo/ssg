@@ -7,6 +7,9 @@
 #   ssg-mode update   rebuild and restart ssg (while on)
 #   ssg-mode status   whether ssg runs, and ssg doctor
 #   ssg-mode log      follow ssg's log
+#   ssg-mode record [FILE | off]
+#                     restart ssg recording every event to FILE (for
+#                     `ssg replay`), or restart it without recording
 
 set -euo pipefail
 
@@ -66,11 +69,13 @@ xml() {
   printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
-# write_plist: the launchd agent. It is written beside the plist and checked
-# first, so a bad path never replaces the plist launchd uses.
+# write_plist [RECORDING]: the launchd agent, recording to RECORDING if given.
+# It is written beside the plist and checked first, so a bad path never
+# replaces the plist launchd uses.
 write_plist() {
   local args new="$plist.new"
   args="<string>$(xml "$bin")</string><string>daemon</string>"
+  if [ -n "${1:-}" ]; then args="$args<string>--record</string><string>$(xml "$1")</string>"; fi
   mkdir -p "$(dirname "$plist")" "$(dirname "$log")"
   cat >"$new" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -176,8 +181,36 @@ case "${1:-}" in
   log)
     exec tail -n 40 -f "$log"
     ;;
+  record)
+    [ -e "$plist" ] || die "ssg is off; \`ssg-mode on\` starts it"
+    recording=${2:-$HOME/Library/Logs/ssg-events.jsonl}
+    if [ "$recording" != off ] && [ -e "$recording" ] && [ ! -f "$recording" ]; then
+      die "$recording exists and is not a file; ssg is unchanged"
+    fi
+    if [ "$recording" = off ]; then
+      write_plist
+    else
+      case $recording in /*) ;; *) recording="$PWD/$recording" ;; esac
+      write_plist "$recording"
+    fi
+    # The plist changed, so launchd must read it again. bootout returns
+    # before the job is gone, and bootstrap fails until it is.
+    if loaded; then launchctl bootout "gui/$uid/$label"; fi
+    for _ in $(seq 50); do
+      loaded || break
+      sleep 0.1
+    done
+    launchctl bootstrap "gui/$uid" "$plist"
+    wait_for_ssg || die "ssg did not restart; see $log"
+    if [ "$recording" = off ]; then
+      say "ssg restarted without recording"
+    else
+      say "ssg restarted, recording every event to $recording"
+      say "window titles are left out; \`ssg replay $recording\` checks it, \`ssg-mode record off\` stops"
+    fi
+    ;;
   *)
-    sed -n '2,9s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+    sed -n '2,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
     exit 2
     ;;
 esac

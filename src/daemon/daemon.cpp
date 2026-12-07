@@ -6,12 +6,18 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
+#include <cstring>
 #include <format>
 #include <memory>
 #include <vector>
@@ -20,6 +26,7 @@
 #include "core/reduce.hpp"
 #include "ipc/ipc.hpp"
 #include "platform/mac.hpp"
+#include "record/record.hpp"
 
 namespace ssg {
 namespace {
@@ -31,7 +38,10 @@ class Daemon {
         lua_queue_(dispatch_queue_create("dev.ssg.lua", platform::serial_queue())),
         lua_(std::make_unique<config::Runtime>()) {}
 
-  ~Daemon() { dispatch_release(lua_queue_); }
+  ~Daemon() {
+    dispatch_release(lua_queue_);
+    if (recording_) std::fclose(recording_);
+  }
 
   int run() {
     post_ = [this](Event event) { platform::on_main([this, e = std::move(event)] { dispatch(e); }); };
@@ -49,6 +59,9 @@ class Daemon {
       return 1;
     }
     server_ = std::move(*server);
+    // Only now, with the socket ours: a second daemon started by mistake
+    // must not move aside the recording the running one writes.
+    if (!options_.record_path.empty() && !start_recording()) return 1;
 
     Capabilities caps = capabilities(options_.prompt);
     if (auto tap = platform::HotkeyTap::start(options_.listen_only, post_)) {
@@ -128,6 +141,7 @@ class Daemon {
   }
 
   void dispatch(const Event& event) {
+    if (recording_) write_record(event);
     Step step = reduce(std::move(state_), event);
     state_ = std::move(step.state);
     check(event);
@@ -248,6 +262,61 @@ class Daemon {
 
   void perform(const Log& e) { platform::log(e.level, e.message); }
 
+  bool start_recording() {
+    // launchd restarts a daemon that crashed, and the new one must not wipe
+    // the events that led up to the crash: the last recording moves aside.
+    const std::string& path = options_.record_path;
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) == 0) {
+      // Only a regular file is a recording; anything else is not ssg's to move.
+      if (!S_ISREG(st.st_mode)) {
+        platform::log(Log::Level::Error, std::format("cannot record to {}: it exists and is not a file", path));
+        return false;
+      }
+      if (st.st_size > 0) {
+        std::string previous = path + ".prev";
+        if (std::rename(path.c_str(), previous.c_str()) != 0) {
+          // Truncating now would erase the only copy of the last recording.
+          platform::log(Log::Level::Error, std::format("cannot keep the last recording as {}: {}; not recording",
+                                                       previous, std::strerror(errno)));
+          return false;
+        }
+        platform::log(Log::Level::Info, std::format("kept the last recording as {}", previous));
+      }
+    }
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    // open's mode applies only to a file it creates.
+    if (fd >= 0 && ::fchmod(fd, 0600) != 0) {
+      ::close(fd);
+      fd = -1;
+    }
+    if (fd < 0 || !(recording_ = fdopen(fd, "w"))) {
+      platform::log(Log::Level::Error,
+                    std::format("cannot record to {}: {}", options_.record_path, std::strerror(errno)));
+      if (fd >= 0) ::close(fd);
+      return false;
+    }
+    // A line at a time, so a crash loses nothing that led up to it.
+    setvbuf(recording_, nullptr, _IOLBF, 0);
+    platform::log(Log::Level::Info, std::format("recording events to {}", options_.record_path));
+    return true;
+  }
+
+  void write_record(const Event& event) {
+    std::string text = record::line(event);
+    recorded_ += text.size() + 1;
+    if (recorded_ > kMaxRecording) {
+      platform::log(Log::Level::Error,
+                    std::format("stopped recording: {} reached {} MiB", options_.record_path, kMaxRecording >> 20));
+      std::fclose(std::exchange(recording_, nullptr));
+      return;
+    }
+    std::fputs(text.c_str(), recording_);
+    std::fputc('\n', recording_);
+  }
+
+  std::FILE* recording_ = nullptr;
+  std::size_t recorded_ = 0;
   bool broken_ = false;  // an invariant is broken and has been logged
   DaemonOptions options_;
   dispatch_queue_t lua_queue_;

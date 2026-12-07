@@ -2,7 +2,7 @@
 # macOS only; elsewhere `ssg daemon` says so.
 if(APPLE)
   add_library(ssg_daemon daemon.cpp)
-  target_link_libraries(ssg_daemon PUBLIC ssg_core PRIVATE ssg_config ssg_ipc ssg_platform ssg_options)
+  target_link_libraries(ssg_daemon PUBLIC ssg_core PRIVATE ssg_config ssg_ipc ssg_platform ssg_record ssg_options)
 else()
   add_library(ssg_daemon daemon_unsupported.cpp)
   target_link_libraries(ssg_daemon PUBLIC ssg_core PRIVATE ssg_options)

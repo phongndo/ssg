@@ -1,9 +1,10 @@
 // The ssg command line: the daemon and its client in one binary.
 //
-//   ssg daemon [--config PATH] [--no-prompt] [--listen-only]
+//   ssg daemon [--config PATH] [--no-prompt] [--listen-only] [--record FILE]
 //   ssg <method> [VALUE] [key=value ...] [--json]
 //   ssg call <method> [JSON]
 //   ssg bench <app> <app> [-n N] [--command 'CMD {}']
+//   ssg replay <file> [--trace]
 //   ssg check [PATH]
 
 #include "cli/cli.hpp"
@@ -61,10 +62,11 @@ namespace {
 void usage(std::FILE* out) {
   std::println(out, "ssg {}: a keyboard-driven window manager for macOS\n", kVersion);
   std::println(out, "Usage:");
-  std::println(out, "  ssg daemon [--config PATH] [--no-prompt] [--listen-only]");
+  std::println(out, "  ssg daemon [--config PATH] [--no-prompt] [--listen-only] [--record FILE]");
   std::println(out, "  ssg <method> [VALUE] [key=value ...] [--json]");
   std::println(out, "  ssg call <method> [JSON-PARAMS]");
   std::println(out, "  ssg bench <bundle-id> <bundle-id> [-n N] [--command 'CMD {{}}']");
+  std::println(out, "  ssg replay <file> [--trace]       replay a recording, checking ssg's invariants");
   std::println(out, "  ssg check [PATH]                  load a config as the daemon would, without one running\n");
   std::println(out, "Methods:");
   for (const auto& m : proto::methods()) std::println(out, "  {:<15} {}", m.name, m.summary);
@@ -209,6 +211,8 @@ int run_daemon_command(std::span<char*> args) {
       options.prompt = false;
     } else if (arg == "--listen-only") {
       options.listen_only = true;
+    } else if (arg == "--record" && i + 1 < args.size()) {
+      options.record_path = args[++i];
     } else {
       std::println(stderr, "ssg daemon: unknown option '{}'", arg);
       return kUsage;
@@ -240,6 +244,7 @@ int ssg::run(int argc, char** argv) {
   if (command == "daemon") return run_daemon_command(rest);
   if (command == "call") return run_call(rest);
   if (command == "bench") return run_bench(rest);
+  if (command == "replay") return run_replay(rest);
   if (command == "check") return run_check(rest);
   return run_method(command, rest);
 }

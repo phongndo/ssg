@@ -300,6 +300,23 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
   window listings and moves, pointer presses, platform answers, deadlines and
   requests. It checks the invariants after every step, that every request
   gets exactly one reply, and that nothing is left pending.
+- **Fuzzing.** `ssg_reduce_fuzz` does the same with libFuzzer choosing the
+  sequence. A fuzz build instruments every library, so libFuzzer is guided
+  by the reducer's own branches. It found one bug so far: an app reported active before its
+  launch was left out of the recency order. Live traces show macOS reporting
+  the launch first, but events from different sources can arrive in any
+  order, so the reducer now handles both.
+- **Recordings.** `ssg daemon --record FILE` writes every event the reducer
+  sees as a JSON line, without window titles or pointer positions (only Lua
+  reads those, and Lua's results are recorded as events of their own), with
+  control characters escaped; `ssg replay FILE` runs them
+  through the reducer and checks the invariants, so a bug seen live can be
+  replayed and stepped through. Lua results and timers reach the reducer as
+  events, so a replay passes through the same states. Every event type
+  round-trips in the tests, and a line without a known `type` is refused
+  rather than guessed. A recording rotates only a regular file, and never
+  truncates one it could not move aside; a daemon that cannot take the
+  socket leaves the recording alone.
 - The tests run under AddressSanitizer and UndefinedBehaviorSanitizer (the
   `asan` preset) on macOS and Linux, and under ThreadSanitizer (`tsan`).
 - Replies never echo a client's raw bytes. Error messages quote at most a

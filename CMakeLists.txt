@@ -34,6 +34,17 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   endif()
 endif()
 
+# libFuzzer targets for the protocol and the reducer (needs LLVM clang with
+# libFuzzer, as in the Linux dev shell): cmake -B build/fuzz -DSSG_FUZZ=ON.
+# Every library is built with coverage and sanitizers, so the fuzzer sees the
+# branches of the code it drives, not only of its own entry point; the fuzz
+# targets alone link libFuzzer's main.
+option(SSG_FUZZ "Build the fuzz targets" OFF)
+if(SSG_FUZZ)
+  add_compile_options(-fsanitize=fuzzer-no-link,address,undefined)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
 add_library(ssg_options INTERFACE)
 target_compile_options(ssg_options INTERFACE -Wall -Wextra -Wpedantic -Wshadow -Wconversion
                                              -Wno-sign-conversion $<$<BOOL:${SSG_WERROR}>:-Werror>)
@@ -62,9 +73,6 @@ if(SSG_TESTS)
   add_test(NAME ssg COMMAND ssg_tests)
 endif()
 
-# libFuzzer target for everything a client can send (needs LLVM clang with
-# libFuzzer, as in the Linux dev shell): cmake -B build/fuzz -DSSG_FUZZ=ON
-option(SSG_FUZZ "Build the protocol fuzz target" OFF)
 
 add_subdirectory(third_party)
 add_subdirectory(src)

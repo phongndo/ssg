@@ -16,8 +16,9 @@ cmake --preset release && cmake --build --preset release
 ctest --preset asan             # after building the asan preset (tsan works the same)
 ```
 
-On Linux, `-DSSG_FUZZ=ON` adds `ssg_proto_fuzz`, a libFuzzer target for the
-request and reply parsers.
+On Linux, `-DSSG_FUZZ=ON` adds two libFuzzer targets: `ssg_proto_fuzz` for the
+request and reply parsers, and `ssg_reduce_fuzz`, which drives the reducer
+with event sequences and checks its invariants after every step.
 
 Builds on Linux produce the client and run every test. The daemon is macOS only.
 
@@ -28,11 +29,12 @@ include/ssg/ssg.hpp   libssg's interface: ssg::run, all the binary calls
 src/main.cpp          the binary: hands its arguments to libssg
 src/core/             state, events, effects and the pure reducer (no OS calls)
 src/proto/            JSON-RPC: requests to commands, results to JSON
+src/record/           recordings of the reducer's events, for `ssg replay`
 src/ipc/              the unix socket server and client
 src/config/           the Lua config
 src/platform/         macOS: keyboard event tap, NSWorkspace, SkyLight
 src/daemon/           runs the reducer and performs its effects
-src/cli/              the command line, its output and `ssg bench`
+src/cli/              the command line, its output, `ssg bench` and `ssg replay`
 third_party/lua/      Lua 5.4, compiled as C++
 ```
 
@@ -155,6 +157,7 @@ ssg-mode update    # after changing the code: rebuild, check the config loads, r
 ssg-mode status    # whether ssg runs, plus ssg doctor
 ssg-mode log       # follow ~/Library/Logs/ssg.log
 ssg-mode off       # stop ssg
+ssg-mode record [FILE | off]   # restart, recording every event (see below)
 ```
 
 The first `ssg-mode on` copies [examples/init.lua](examples/init.lua) to
@@ -164,6 +167,21 @@ certificate, so the grant survives rebuilds. `ssg-mode update` loads your
 config with the new build before restarting, and stops if it does not load,
 so an update never leaves you without keys. Methods that were removed say
 what replaced them: `mark.set` and `mark.jump` are a few lines of Lua now.
+
+### Recording a bug
+
+`ssg-mode record` restarts ssg so that it writes every event its reducer sees
+to a file (by default `~/Library/Logs/ssg-events.jsonl`, readable only by
+you, at most 256 MiB). When ssg restarts, after a crash or an update, the
+recording so far moves to `FILE.prev` and a new one starts. `ssg replay FILE`
+runs it through the same reducer and checks ssg's invariants after every
+event; `--trace` lists each event and what it caused.
+
+A recording holds the running apps (bundle ids and paths), window ids and
+frames, screens, the config's path and any error loading it, the commands
+you ran with their parameters, the bound keys you pressed and when you
+clicked. It holds no window titles, no keys that are not bound, and no
+pointer positions. `ssg-mode record off` stops it.
 
 ## License
 

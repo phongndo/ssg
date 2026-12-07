@@ -38,5 +38,8 @@ void print_result(std::string_view method, const std::string& result);
 
 // bench.cpp: ssg bench.
 int run_bench(std::span<char*> args);
+// ssg replay <file> [--trace]: runs a recording (ssg daemon --record) through
+// the reducer and checks its invariants after every event.
+int run_replay(std::span<char*> args);
 
 }  // namespace ssg::cli
