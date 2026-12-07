@@ -88,6 +88,21 @@ TEST_CASE("the state snapshot lists bindings with their parameters") {
   CHECK(reply->result.find(R"("front":5)") != std::string::npos);
 }
 
+TEST_CASE("the state snapshot lists windows, focused windows and screens") {
+  State state;
+  state.apps = {{5, {"md.obsidian", ""}}};
+  state.windows = {{9, 5, "notes", {10, 44, 800, 600}, true, false, false}};
+  state.focused = {{5, 9}};
+  state.screens = {{1, "Built-in", {0, 0, 1728, 1117}, {0, 33, 1728, 1084}}};
+  auto reply = parse_reply(reply_line("1", Snapshot{state}));
+  REQUIRE(reply);
+  CHECK(reply->result.find(
+            R"("windows":[{"id":9,"pid":5,"title":"notes","frame":{"x":10,"y":44,"w":800,"h":600},"standard":true,)"
+            R"("minimized":false,"fullscreen":false}])") != std::string::npos);
+  CHECK(reply->result.find(R"("focused":{"5":9})") != std::string::npos);
+  CHECK(reply->result.find(R"("visible":{"x":0,"y":33,"w":1728,"h":1084})") != std::string::npos);
+}
+
 namespace {
 // True if the line is safe to send: no raw control bytes and valid UTF-8.
 bool clean(std::string_view line) {

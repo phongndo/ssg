@@ -119,6 +119,9 @@ struct StateView {
   std::string_view version;
   std::optional<Pid> front;
   std::vector<RunningApp> apps;
+  const std::vector<Window>* windows;
+  const std::map<Pid, WindowId>* focused;
+  const std::vector<Screen>* screens;
   std::vector<BindingView> bindings;
   const ConfigStatus* config;
   const Capabilities* caps;
@@ -152,7 +155,8 @@ std::string json(const T& value) {
 struct ResultWriter {
   std::string operator()(const Snapshot& s) const {
     const State& st = s.state;
-    StateView view{kVersion, st.front, st.apps, {}, &st.config, &st.caps, {}, st.waits.size()};
+    StateView view{kVersion, st.front,   st.apps,  &st.windows,  &st.focused,    &st.screens,
+                   {},       &st.config, &st.caps, std::nullopt, st.waits.size()};
     for (const auto& b : st.bindings) view.bindings.push_back(binding_view(b));
     if (st.summon) view.summon = SummonView{st.summon->app.bundle_id, phase_name(st.summon->phase)};
     return json(view);

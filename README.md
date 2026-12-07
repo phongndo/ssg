@@ -79,8 +79,12 @@ end)
 | `ssg.front()` | the front app as `{ bundle_id, path, pid }`, or nil |
 | `ssg.apps()` | the running apps, most recently active first |
 | `ssg.summon(app)` | bring an app forward: a bundle id, or a table from `front()`/`apps()` |
+| `ssg.windows()` | windows on screen: `{ id, pid, app, title, frame, standard, minimized, fullscreen, focused }` |
+| `ssg.focused()` | the front app's focused window, or nil |
+| `ssg.screens()` | displays: `{ id, name, frame, visible }`, the main one first |
 
-Functions read the apps as they were when the key was pressed. Lua state, such
+Functions read apps, windows and screens as they were when the key was
+pressed. Frames are in points from the top left of the main display. Lua state, such
 as a mark, lasts until the config reloads.
 
 ## Permissions

@@ -57,6 +57,7 @@ class Reducer {
     s_.caps = e.caps;
     s_.config.path = e.config_path;
     if (s_.front) touch(*s_.front);
+    for (const auto& app : s_.apps) fx_.push_back(WatchWindows{app.pid});
     fx_.push_back(LoadConfig{s_.config.path});
   }
 
@@ -73,14 +74,20 @@ class Reducer {
   }
 
   void operator()(const AppLaunched& e) {
-    if (!find_pid(e.app.pid)) s_.apps.push_back(e.app);
+    if (!find_pid(e.app.pid)) {
+      s_.apps.push_back(e.app);
+      fx_.push_back(WatchWindows{e.app.pid});
+    }
     if (s_.summon && s_.summon->phase == Phase::Launching && s_.summon->app.bundle_id == e.app.app.bundle_id) {
       s_.summon->pid = e.app.pid;
     }
   }
 
   void operator()(const AppTerminated& e) {
+    if (find_pid(e.pid)) fx_.push_back(UnwatchWindows{e.pid});
     std::erase_if(s_.apps, [&](const RunningApp& a) { return a.pid == e.pid; });
+    std::erase_if(s_.windows, [&](const Window& w) { return w.pid == e.pid; });
+    s_.focused.erase(e.pid);
     if (s_.front == e.pid) s_.front.reset();
     if (s_.summon && s_.summon->pid == e.pid) {
       fail_summon("terminated", std::format("{} quit before it came to the front", s_.summon->app.bundle_id));
@@ -110,6 +117,39 @@ class Reducer {
       std::erase_if(s_.waits, done);
     }
   }
+
+  // Window events can arrive after their app quit or the window closed; those
+  // are ignored.
+  void operator()(const WindowsListed& e) {
+    if (!find_pid(e.pid)) return;
+    std::erase_if(s_.windows, [&](const Window& w) { return w.pid == e.pid; });
+    std::size_t kept = 0;
+    for (const auto& w : e.windows) {
+      if (kept == kMaxWindowsPerApp) break;
+      if (w.pid != e.pid || w.id == 0 || find_window(w.id)) continue;
+      s_.windows.push_back(w);
+      ++kept;
+    }
+    const Window* focused = e.focused ? find_window(*e.focused) : nullptr;
+    if (focused && focused->pid == e.pid) {
+      s_.focused[e.pid] = focused->id;
+    } else {
+      s_.focused.erase(e.pid);
+    }
+  }
+
+  void operator()(const WindowUpdated& e) {
+    Window* w = find_window(e.window.id);
+    if (!w || w->pid != e.window.pid) return;
+    *w = e.window;
+  }
+
+  void operator()(const WindowFocused& e) {
+    const Window* w = find_window(e.id);
+    if (w && w->pid == e.pid) s_.focused[e.pid] = e.id;
+  }
+
+  void operator()(const ScreensChanged& e) { s_.screens = e.screens; }
 
   void operator()(const LaunchFailed& e) {
     if (s_.summon && s_.summon->phase == Phase::Launching && s_.summon->app.bundle_id == e.bundle_id) {
@@ -295,6 +335,11 @@ class Reducer {
   void touch(Pid pid) {
     auto it = std::ranges::find(s_.apps, pid, &RunningApp::pid);
     if (it != s_.apps.end()) std::rotate(s_.apps.begin(), it, it + 1);
+  }
+
+  Window* find_window(WindowId id) {
+    auto it = std::ranges::find(s_.windows, id, &Window::id);
+    return it == s_.windows.end() ? nullptr : &*it;
   }
 
   const RunningApp* find_pid(Pid pid) const {

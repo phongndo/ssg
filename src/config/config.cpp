@@ -287,6 +287,91 @@ int l_apps(lua_State* L) {
   return 1;
 }
 
+void push_rect(lua_State* L, const Rect& r) {
+  lua_createtable(L, 0, 4);
+  for (auto [name, value] : {std::pair{"x", r.x}, std::pair{"y", r.y}, std::pair{"w", r.w}, std::pair{"h", r.h}}) {
+    lua_pushnumber(L, value);
+    lua_setfield(L, -2, name);
+  }
+}
+
+void push_window(lua_State* L, const World& world, const Window& w) {
+  lua_createtable(L, 0, 9);
+  lua_pushinteger(L, w.id);
+  lua_setfield(L, -2, "id");
+  lua_pushinteger(L, w.pid);
+  lua_setfield(L, -2, "pid");
+  for (const auto& app : world.apps) {
+    if (app.pid != w.pid) continue;
+    lua_pushlstring(L, app.app.bundle_id.data(), app.app.bundle_id.size());
+    lua_setfield(L, -2, "app");
+  }
+  lua_pushlstring(L, w.title.data(), w.title.size());
+  lua_setfield(L, -2, "title");
+  push_rect(L, w.frame);
+  lua_setfield(L, -2, "frame");
+  auto focused = world.focused.find(w.pid);
+  for (auto [name, value] :
+       {std::pair{"standard", w.standard}, std::pair{"minimized", w.minimized}, std::pair{"fullscreen", w.fullscreen},
+        std::pair{"focused", focused != world.focused.end() && focused->second == w.id}}) {
+    lua_pushboolean(L, value);
+    lua_setfield(L, -2, name);
+  }
+}
+
+// ssg.windows(): windows on screen, the most recently active app's first.
+int l_windows(lua_State* L) {
+  const World* world = session(L).world;
+  lua_newtable(L);
+  if (!world) return 1;
+  lua_Integer n = 0;
+  for (const auto& app : world->apps) {
+    for (const auto& w : world->windows) {
+      if (w.pid != app.pid) continue;
+      push_window(L, *world, w);
+      lua_rawseti(L, -2, ++n);
+    }
+  }
+  return 1;
+}
+
+// ssg.focused(): the front app's focused window, or nil.
+int l_focused(lua_State* L) {
+  const World* world = session(L).world;
+  if (world && world->front) {
+    if (auto it = world->focused.find(*world->front); it != world->focused.end()) {
+      for (const auto& w : world->windows) {
+        if (w.id != it->second) continue;
+        push_window(L, *world, w);
+        return 1;
+      }
+    }
+  }
+  lua_pushnil(L);
+  return 1;
+}
+
+// ssg.screens(): the displays, the main one first.
+int l_screens(lua_State* L) {
+  const World* world = session(L).world;
+  std::size_t n = world ? world->screens.size() : 0;
+  lua_createtable(L, static_cast<int>(n), 0);
+  for (std::size_t i = 0; i < n; ++i) {
+    const Screen& s = world->screens[i];
+    lua_createtable(L, 0, 4);
+    lua_pushinteger(L, s.id);
+    lua_setfield(L, -2, "id");
+    lua_pushlstring(L, s.name.data(), s.name.size());
+    lua_setfield(L, -2, "name");
+    push_rect(L, s.frame);
+    lua_setfield(L, -2, "frame");
+    push_rect(L, s.visible);
+    lua_setfield(L, -2, "visible");
+    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+  }
+  return 1;
+}
+
 void stop_slow_lua(lua_State* L, lua_Debug*) {
   lua_getfield(L, LUA_REGISTRYINDEX, kSessionKey);
   auto* s = static_cast<Session*>(lua_touserdata(L, -1));
@@ -360,7 +445,8 @@ std::expected<std::vector<Binding>, std::string> Runtime::load(const std::string
 
   lua_newtable(L);
   for (auto [name, fn] : {std::pair{"bind", &l_bind}, std::pair{"summon", &l_summon}, std::pair{"front", &l_front},
-                          std::pair{"apps", &l_apps}}) {
+                          std::pair{"apps", &l_apps}, std::pair{"windows", &l_windows},
+                          std::pair{"focused", &l_focused}, std::pair{"screens", &l_screens}}) {
     lua_pushlightuserdata(L, s);
     lua_pushcclosure(L, fn, 1);
     lua_setfield(L, -2, name);

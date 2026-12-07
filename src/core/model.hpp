@@ -37,6 +37,44 @@ struct RunningApp {
   AppRef app;
 };
 
+// A rectangle in points, in global coordinates with the origin at the top
+// left of the main display and y growing down, as the Accessibility API uses.
+struct Rect {
+  double x = 0;
+  double y = 0;
+  double w = 0;
+  double h = 0;
+
+  friend bool operator==(const Rect&, const Rect&) = default;
+};
+
+// macOS's window number (CGWindowID): stable for the window's life.
+using WindowId = std::uint32_t;
+
+struct Window {
+  WindowId id = 0;
+  Pid pid = 0;
+  std::string title;
+  Rect frame;
+  bool standard = true;  // an ordinary window, not a dialog, panel or sheet
+  bool minimized = false;
+  bool fullscreen = false;
+
+  friend bool operator==(const Window&, const Window&) = default;
+};
+
+struct Screen {
+  std::uint32_t id = 0;  // CGDirectDisplayID
+  std::string name;
+  Rect frame;    // the whole display
+  Rect visible;  // without the menu bar and the Dock
+
+  friend bool operator==(const Screen&, const Screen&) = default;
+};
+
+// At most this many windows are kept per app; more are ignored.
+inline constexpr std::size_t kMaxWindowsPerApp = 256;
+
 // ---------------------------------------------------------------------------
 // Commands: one vocabulary for key bindings, Lua and IPC.
 
@@ -139,6 +177,13 @@ struct State {
   // Regular (Dock) apps, most recently active first.
   std::vector<RunningApp> apps;
   std::optional<Pid> front;
+  // Windows as the Accessibility API reports them (the Spaces on screen, as
+  // far as tested), grouped by app. ssg keeps them current from
+  // notifications and never asks macOS on demand.
+  std::vector<Window> windows;
+  // Each app's focused window.
+  std::map<Pid, WindowId> focused;
+  std::vector<Screen> screens;  // the main display first
   std::vector<Binding> bindings;
   ConfigStatus config;
   Capabilities caps;
@@ -212,6 +257,28 @@ struct AppActivated {
   Pid pid = 0;
   Time at{};
 };
+// The windows an app has on the Spaces on screen, front to back, and its
+// focused window. Replaces what ssg knew of that app's windows.
+struct WindowsListed {
+  Pid pid = 0;
+  std::vector<Window> windows;
+  std::optional<WindowId> focused;
+  Time at{};
+};
+// One window moved, resized, was retitled, minimized or restored.
+struct WindowUpdated {
+  Window window;
+  Time at{};
+};
+struct WindowFocused {
+  Pid pid = 0;
+  WindowId id = 0;
+  Time at{};
+};
+struct ScreensChanged {
+  std::vector<Screen> screens;
+  Time at{};
+};
 struct LaunchFailed {
   std::string bundle_id;
   std::string message;
@@ -245,8 +312,9 @@ struct CapabilitiesChanged {
   Time at{};
 };
 
-using Event = std::variant<Started, KeyDown, AppLaunched, AppTerminated, AppActivated, LaunchFailed, RequestReceived,
-                           ScriptCommand, ConfigLoaded, ConfigFailed, DeadlineFired, CapabilitiesChanged>;
+using Event = std::variant<Started, KeyDown, AppLaunched, AppTerminated, AppActivated, WindowsListed, WindowUpdated,
+                           WindowFocused, ScreensChanged, LaunchFailed, RequestReceived, ScriptCommand, ConfigLoaded,
+                           ConfigFailed, DeadlineFired, CapabilitiesChanged>;
 
 // ---------------------------------------------------------------------------
 // Effects: work the platform performs. Results come back as events.
@@ -261,6 +329,13 @@ struct ForceFront {
 };
 struct Launch {
   AppRef app;
+};
+// Start or stop following an app's windows.
+struct WatchWindows {
+  Pid pid = 0;
+};
+struct UnwatchWindows {
+  Pid pid = 0;
 };
 // Deliver DeadlineFired{id} at `at`.
 struct StartDeadline {
@@ -285,6 +360,7 @@ struct Log {
   std::string message;
 };
 
-using Effect = std::variant<Activate, ForceFront, Launch, StartDeadline, LoadConfig, CallLua, Reply, Log>;
+using Effect = std::variant<Activate, ForceFront, Launch, WatchWindows, UnwatchWindows, StartDeadline, LoadConfig,
+                            CallLua, Reply, Log>;
 
 }  // namespace ssg

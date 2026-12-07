@@ -83,6 +83,49 @@ socket ─▶ │ IPC server   │ ───────────▶ │     
   `ScriptCommand` events, run like a key's. A handle from a replaced config
   does nothing.
 
+### Windows
+
+ssg follows the windows of every regular app through the Accessibility API.
+Measured on macOS 27 (M-series, December 2026):
+
+| Call | Cost |
+|---|---|
+| Window number (`_AXUIElementGetWindow`) | 0.05 ms |
+| Read one window's frame | 0.15–0.4 ms |
+| List an app's windows | 4–31 ms |
+| Move a window | ~1 ms |
+| Resize a window | 4–47 ms (Terminal 4–8, TextEdit 6–12, Finder 16–47) |
+
+- **Each app has its own queue.** An Accessibility call blocks until the app
+  answers, so every call for an app runs on that app's serial queue, with a
+  one-second timeout. A hung app delays only itself; the main thread makes no
+  Accessibility calls. Shutdown waits half a second for the queues, then
+  leaves a hung one behind.
+- **A cache kept by notifications.** Observers on each app and window run on
+  the main run loop and only queue work. A move, resize or retitle reads that
+  one window; at most one read per window and one listing per app wait at a
+  time, so a drag costs a read or two. Opening or closing a window lists the
+  app again, as does a Space change. Lua and `ssg state` read the cache and
+  never query macOS.
+- **Windows are plain data in the core.** `WindowsListed` replaces an app's
+  windows, `WindowUpdated` one window, `WindowFocused` an app's focused window.
+  Events can arrive after the window closed or the app quit; the reducer
+  ignores what it does not know. A window id belongs to one app.
+- **One coordinate system:** points, origin at the top left of the main
+  display, y down, as the Accessibility API reports windows. AppKit's screens
+  are converted at the boundary (`from_appkit` in `src/core/geometry.hpp`).
+- **What ssg sees.** Windows with the role `AXWindow` and a window number.
+  The Accessibility API is said to report only windows on the Spaces on
+  screen; that is not yet verified (tested on one Space). `standard` marks
+  ordinary windows, so layouts can skip
+  dialogs and panels. A window closed to the background (Spotify's, after
+  Cmd-W) is not offered by the Accessibility API, so ssg does not list it.
+- **Setting frames (next).** Apps round sizes: Terminal snaps to its character
+  grid, so a request for 700 x 500 lands at 699 x 499. A frame command will
+  skip a frame the window already has, accept whatever frame the app settles
+  on, and never retry. Resizes cost far more than moves, so a layout moves
+  only the windows whose frames change, each app on its own queue.
+
 ### Summon
 
 Summon brings an app to the front, as Cmd-Tab does, or launches it.
@@ -137,10 +180,15 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
 ## Roadmap
 
 v0.1 replaces the app-switching half of a yabai + skhd setup: summon,
-previous-app, keys bound to Lua functions, bench and doctor. Next, in order:
+previous-app, keys bound to Lua functions, a live view of windows and
+screens, bench and doctor. Next, in order:
 
-- **Windows.** Use the Accessibility API to bring a specific window forward:
-  the app's window on the current Space first, as `focus-app` does today.
+- **Window commands.** Focus a window and set its frame, from keys, Lua, the
+  CLI and IPC, through one command table. Then snapping, written in Lua.
+- **Setups as scripts.** A Lua function that arranges a task, such as a reader
+  on the left and notes on the right, bound to a key or run from the CLI.
+- **An agent skill.** A skill file, like Rex's, that teaches agents ssg's CLI
+  and `--json` output.
 - **Layers and layouts.** Splits, stacks across apps, floats, and the backdrop.
 - **The rest of the agent surface.** An event stream with snapshot and diffs,
   `apply --plan`, and an MCP server.

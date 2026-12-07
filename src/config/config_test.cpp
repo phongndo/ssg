@@ -49,7 +49,14 @@ ssg.bind("alt-0x27", function() end)
 
 namespace {
 
-const config::World kWorld{Pid{10}, {{10, {"a.one", "/Applications/One.app"}}, {20, {"b.two", ""}}}};
+config::World world_with(Pid front) {
+  config::World world;
+  world.front = front;
+  world.apps = {{10, {"a.one", "/Applications/One.app"}}, {20, {"b.two", ""}}};
+  return world;
+}
+
+const config::World kWorld = world_with(10);
 
 LuaFunction function_for(const std::vector<Binding>& bindings, std::string_view chord) {
   for (const auto& b : bindings) {
@@ -79,7 +86,7 @@ ssg.bind("alt-p", function() ssg.summon(ssg.apps()[2].bundle_id) end)
   CHECK(commands->empty());  // nothing marked yet
 
   REQUIRE(lua.call(set, kWorld));
-  commands = lua.call(jump, config::World{Pid{20}, kWorld.apps});
+  commands = lua.call(jump, world_with(20));
   REQUIRE(commands);
   REQUIRE(commands->size() == 1);
   CHECK(std::get<Summon>(commands->front()).app == "a.one");
@@ -89,6 +96,30 @@ ssg.bind("alt-p", function() ssg.summon(ssg.apps()[2].bundle_id) end)
   REQUIRE(commands);
   REQUIRE(commands->size() == 1);
   CHECK(std::get<Summon>(commands->front()).app == "b.two");
+}
+
+TEST_CASE("functions read windows and screens") {
+  TempConfig cfg(R"(
+ssg.bind("alt-w", function()
+  local w = ssg.focused()
+  local s = ssg.screens()[1]
+  local all = ssg.windows()
+  -- Summon the app of the second window, to report what Lua saw.
+  ssg.summon(string.format("%s|%d|%s|%d|%d|%s|%d", w.app, w.id, w.title, w.frame.w, s.visible.y, all[2].app, #all))
+end)
+)");
+  config::Runtime lua;
+  auto bindings = cfg.load(lua);
+  REQUIRE_MESSAGE(bindings, bindings.error());
+  config::World world = kWorld;
+  world.windows = {
+      {7, 20, "notes", {0, 0, 300, 200}}, {5, 10, "doc", {0, 0, 800, 600}}, {6, 10, "other", {1, 2, 3, 4}}};
+  world.focused = {{10, 5}};
+  world.screens = {{1, "Built-in", {0, 0, 1728, 1117}, {0, 33, 1728, 1084}}};
+  auto commands = lua.call(function_for(*bindings, "alt-w"), world);
+  REQUIRE_MESSAGE(commands, commands.error());
+  // Windows come in app recency order: pid 10 (front) before pid 20.
+  CHECK(std::get<Summon>(commands->at(0)).app == "a.one|5|doc|800|33|a.one|3");
 }
 
 TEST_CASE("a function's errors are reported, and one that never returns is stopped") {

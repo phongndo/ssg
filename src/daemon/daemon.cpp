@@ -58,6 +58,7 @@ class Daemon {
     }
     caps.event_tap = tap_ != nullptr;
     workspace_ = platform::Workspace::start(post_);
+    windows_ = platform::Windows::start(post_);
 
     platform::log(Log::Level::Info,
                   std::format("ssg {} listening on {}{}", kVersion, options_.socket_path,
@@ -85,6 +86,7 @@ class Daemon {
     platform::log(Log::Level::Info, "ssg stopped");
     tap_.reset();
     server_.reset();  // removes the socket
+    windows_.reset();
     workspace_.reset();
     return 0;
   }
@@ -111,6 +113,9 @@ class Daemon {
     tap_ = std::move(*tap);
     CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDistributedCenter(), this);
     publish_chords();
+    // Window watching failed without the grant too: start it again.
+    windows_ = platform::Windows::start(post_);
+    for (const auto& app : state_.apps) windows_->watch(app.pid);
     dispatch(CapabilitiesChanged{capabilities(false), platform::now()});
     platform::log(Log::Level::Info, "Accessibility granted; hotkeys are on");
   }
@@ -146,6 +151,10 @@ class Daemon {
 
   void perform(const Launch& e) { workspace_->launch(e.app); }
 
+  void perform(const WatchWindows& e) { windows_->watch(e.pid); }
+
+  void perform(const UnwatchWindows& e) { windows_->unwatch(e.pid); }
+
   void perform(const StartDeadline& e) {
     platform::on_main_at(e.at, [this, id = e.id] { dispatch(DeadlineFired{id, platform::now()}); });
   }
@@ -160,7 +169,7 @@ class Daemon {
     });
   }
 
-  config::World world() const { return {state_.front, state_.apps}; }
+  config::World world() const { return {state_.front, state_.apps, state_.windows, state_.focused, state_.screens}; }
 
   void perform(const LoadConfig& e) {
     on_lua([this, path = e.path, w = world()] {
@@ -204,6 +213,7 @@ class Daemon {
   std::unique_ptr<ipc::Server> server_;
   std::unique_ptr<platform::HotkeyTap> tap_;
   std::unique_ptr<platform::Workspace> workspace_;
+  std::unique_ptr<platform::Windows> windows_;
 };
 
 }  // namespace

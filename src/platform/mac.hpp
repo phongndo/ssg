@@ -74,4 +74,26 @@ class Workspace {
   std::unique_ptr<Impl> impl_;
 };
 
+// Windows and screens, through the Accessibility API. Each watched app's
+// Accessibility calls run on that app's own queue, so a hung app delays only
+// itself. Reports WindowsListed, WindowUpdated, WindowFocused and
+// ScreensChanged; screens once at start and again when displays or the Space
+// change. Main thread only.
+class Windows {
+ public:
+  static std::unique_ptr<Windows> start(Post post);
+  // Waits briefly for each app's queue; a hung app is left behind.
+  ~Windows();
+
+  // Starts or stops following an app's windows. Watching twice is harmless.
+  void watch(Pid pid);
+  void unwatch(Pid pid);
+
+  struct Impl;
+
+ private:
+  explicit Windows(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace ssg::platform

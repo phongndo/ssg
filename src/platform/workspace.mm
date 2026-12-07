@@ -1,5 +1,4 @@
-// The one Objective-C++ file: NSWorkspace for app notifications, activation
-// and launching. Everything else ssg does goes through C APIs.
+// NSWorkspace: app notifications, activation and launching.
 
 #import <AppKit/AppKit.h>
 #include <ApplicationServices/ApplicationServices.h>

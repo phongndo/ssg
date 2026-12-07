@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,11 +16,14 @@ namespace ssg::config {
 // $SSG_CONFIG, else $XDG_CONFIG_HOME/ssg/init.lua, else ~/.config/ssg/init.lua.
 std::string default_path();
 
-// What Lua reads through ssg.front() and ssg.apps(): ssg's view when the call
-// began.
+// What Lua reads through ssg.front(), ssg.apps(), ssg.windows(),
+// ssg.focused() and ssg.screens(): ssg's view when the call began.
 struct World {
   std::optional<Pid> front;
   std::vector<RunningApp> apps;  // most recently active first
+  std::vector<Window> windows;
+  std::map<Pid, WindowId> focused;
+  std::vector<Screen> screens;
 };
 
 // The config's Lua. It owns the Lua state the config ran in, so functions the
@@ -32,6 +36,9 @@ struct World {
 //   ssg.summon(app)                     bundle id, or a table from front()/apps()
 //   ssg.front()                         { bundle_id, path, pid } or nil
 //   ssg.apps()                          running apps, most recently active first
+//   ssg.windows()                       windows on screen, by app recency
+//   ssg.focused()                       the front app's focused window, or nil
+//   ssg.screens()                       { id, name, frame, visible }, main first
 //   ssg.version
 class Runtime {
  public:

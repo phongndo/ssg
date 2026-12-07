@@ -16,6 +16,13 @@ const AppRef kNotion{"notion.id", "/Applications/Notion.app"};
 const AppRef kSlack{"com.tinyspeck.slackmacgap", "/Applications/Slack.app"};
 const AppRef kRex{"com.superlogical.rex", "/Applications/Rex.app"};
 
+Window window(WindowId id, Pid pid) {
+  Window w;
+  w.id = id;
+  w.pid = pid;
+  return w;
+}
+
 // Drives the reducer like the daemon does and keeps the effects for checks.
 struct Harness {
   State state;
@@ -74,8 +81,7 @@ TEST_CASE("start-up seeds the active-app order and loads the config") {
   REQUIRE(step.state.apps.size() == 2);
   CHECK(step.state.apps.front().pid == 2);  // the front app moves first
   CHECK(step.state.front == 2);
-  REQUIRE(step.effects.size() == 1);
-  CHECK(std::get<LoadConfig>(step.effects[0]).path == "/x/init.lua");
+  CHECK(std::get<LoadConfig>(step.effects.back()).path == "/x/init.lua");
 }
 
 TEST_CASE("summoning a running app activates it and replies once it is in front") {
@@ -147,7 +153,8 @@ TEST_CASE("summoning an app that is not running launches it") {
 
   h.advance(400ms);
   h.feed(AppLaunched{{40, obsidian}, h.now});
-  CHECK(h.effects.empty());
+  CHECK(h.only<WatchWindows>().pid == 40);
+  CHECK(h.all<Reply>().empty());
   h.advance(100ms);
   h.feed(AppActivated{40, h.now});
   auto done = h.reply<Summoned>();
@@ -235,6 +242,61 @@ TEST_CASE("a key bound to a Lua function calls it, and its commands run like a k
   h.feed(ScriptCommand{Summon{kSlack.bundle_id, ""}, h.now});
   CHECK(h.only<Activate>().pid == 30);
   CHECK(h.all<Reply>().empty());  // nobody to answer
+}
+
+TEST_CASE("windows follow their apps, and late window events are ignored") {
+  Harness h;
+  Window a{1, 10, "a", {0, 0, 800, 600}};
+  Window b{2, 10, "b", {10, 10, 400, 300}};
+  h.feed(WindowsListed{10, {a, b}, WindowId{2}, h.now});
+  REQUIRE(h.state.windows.size() == 2);
+  CHECK(h.state.focused.at(10) == 2);
+
+  Window moved = a;
+  moved.frame = {100, 100, 800, 600};
+  h.feed(WindowUpdated{moved, h.now});
+  CHECK(h.state.windows[0].frame == Rect{100, 100, 800, 600});
+  h.feed(WindowFocused{10, 1, h.now});
+  CHECK(h.state.focused.at(10) == 1);
+
+  // A listing replaces the app's windows: b closed.
+  h.feed(WindowsListed{10, {moved}, WindowId{1}, h.now});
+  CHECK(h.state.windows.size() == 1);
+
+  // Updates for windows or apps ssg does not know change nothing.
+  h.feed(WindowUpdated{b, h.now});
+  h.feed(WindowFocused{10, 2, h.now});
+  h.feed(WindowsListed{999, {window(3, 999)}, std::nullopt, h.now});
+  CHECK(h.state.windows.size() == 1);
+  CHECK(h.state.focused.at(10) == 1);
+  // Another app cannot claim a window id that is taken.
+  h.feed(WindowsListed{20, {window(1, 20)}, std::nullopt, h.now});
+  CHECK(h.state.windows.size() == 1);
+
+  h.feed(AppTerminated{10, h.now});
+  CHECK(h.only<UnwatchWindows>().pid == 10);
+  CHECK(h.state.windows.empty());
+  CHECK(h.state.focused.empty());
+}
+
+TEST_CASE("an app keeps at most kMaxWindowsPerApp windows") {
+  Harness h;
+  std::vector<Window> many(kMaxWindowsPerApp + 10);
+  for (std::size_t i = 0; i < many.size(); ++i) many[i] = window(static_cast<WindowId>(i + 1), 10);
+  h.feed(WindowsListed{10, many, std::nullopt, h.now});
+  CHECK(h.state.windows.size() == kMaxWindowsPerApp);
+}
+
+TEST_CASE("ssg watches the windows of every app it knows") {
+  auto step = reduce(State{}, Started{{{1, kSlack}, {2, kNotion}}, Pid{2}, {}, "/x/init.lua", 0ns});
+  std::set<Pid> watched;
+  for (const auto& e : step.effects) {
+    if (auto* w = std::get_if<WatchWindows>(&e)) watched.insert(w->pid);
+  }
+  CHECK(watched == std::set<Pid>{1, 2});
+  step = reduce(std::move(step.state), AppLaunched{{3, kRex}, 0ns});
+  REQUIRE(step.effects.size() == 1);
+  CHECK(std::get<WatchWindows>(step.effects[0]).pid == 3);
 }
 
 TEST_CASE("a bound key runs its command; repeats and unbound keys do nothing") {
@@ -334,6 +396,26 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
       std::set<Pid> pids;
       for (const auto& a : state.apps) CHECK(pids.insert(a.pid).second);
       if (state.front && pids.contains(*state.front)) CHECK(state.apps.front().pid == *state.front);
+      std::set<WindowId> ids;
+      for (const auto& w : state.windows) {
+        CHECK(ids.insert(w.id).second);
+        CHECK(pids.contains(w.pid));
+      }
+      for (auto [pid, id] : state.focused) {
+        CHECK(pids.contains(pid));
+        CHECK(ids.contains(id));
+      }
+    };
+    // Window ids are drawn from a small range so that apps collide.
+    auto random_windows = [&](Pid pid) {
+      std::vector<Window> out(pick(4));
+      for (auto& w : out) w = {static_cast<WindowId>(1 + pick(12)), pid, "w", {0, 0, 100, 100}};
+      return out;
+    };
+    auto any_pid = [&]() -> Pid {
+      // Usually a running app, sometimes one that has quit.
+      if (state.apps.empty() || pick(5) == 0) return next_pid - 1 - static_cast<Pid>(pick(3));
+      return state.apps[pick(state.apps.size())].pid;
     };
 
     Capabilities caps;
@@ -341,7 +423,7 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
     apply(Started{{}, std::nullopt, caps, "/cfg", now});
     for (int i = 0; i < 60; ++i) {
       now += std::chrono::milliseconds(pick(200));
-      switch (pick(6)) {
+      switch (pick(9)) {
         case 0: apply(AppLaunched{{next_pid++, apps[pick(apps.size())]}, now}); break;
         case 1:
           if (!state.apps.empty()) apply(AppTerminated{state.apps[pick(state.apps.size())].pid, now});
@@ -349,6 +431,20 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
         case 2:
           if (!state.apps.empty()) apply(AppActivated{state.apps[pick(state.apps.size())].pid, now});
           break;
+        case 6: {
+          Pid pid = any_pid();
+          auto windows = random_windows(pid);
+          std::optional<WindowId> focused;
+          if (!windows.empty() && pick(2)) focused = windows[pick(windows.size())].id;
+          apply(WindowsListed{pid, windows, focused, now});
+          break;
+        }
+        case 7: {
+          Pid pid = any_pid();
+          apply(WindowUpdated{{static_cast<WindowId>(1 + pick(12)), pid, "moved", {10, 10, 50, 50}}, now});
+          break;
+        }
+        case 8: apply(WindowFocused{any_pid(), static_cast<WindowId>(1 + pick(12)), now}); break;
         case 3: {
           // Fire every deadline that is due.
           std::vector<std::uint64_t> due;
