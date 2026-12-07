@@ -66,4 +66,5 @@ endif()
 # libFuzzer, as in the Linux dev shell): cmake -B build/fuzz -DSSG_FUZZ=ON
 option(SSG_FUZZ "Build the protocol fuzz target" OFF)
 
+add_subdirectory(third_party)
 add_subdirectory(src)
