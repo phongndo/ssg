@@ -20,6 +20,8 @@
 #include "proto/proto.hpp"
 
 namespace ssg::config {
+
+extern const std::string_view kTileLua;  // lua/tile.lua, embedded at build time
 namespace {
 
 // Lua is built as C++, so its errors unwind as exceptions and destructors
@@ -546,6 +548,24 @@ std::expected<Config, std::string> Runtime::load(const std::string& path, const 
   lua_pushlstring(L, kVersion.data(), kVersion.size());
   lua_setfield(L, -2, "version");
   lua_setglobal(L, "ssg");
+
+  // require("ssg.tile") gets the layouts that ship inside ssg, and require
+  // finds a config's own modules beside it.
+  lua_getglobal(L, "package");
+  lua_getfield(L, -1, "preload");
+  if (luaL_loadbufferx(L, kTileLua.data(), kTileLua.size(), "=ssg.tile", "t") == LUA_OK) {
+    lua_setfield(L, -2, "ssg.tile");
+  } else {
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+  std::string dir = std::filesystem::path(path).parent_path().string();
+  lua_getfield(L, -1, "path");
+  std::string search = std::format("{0}/?.lua;{0}/?/init.lua;{1}", dir, lua_tostring(L, -1));
+  lua_pop(L, 1);
+  lua_pushlstring(L, search.data(), search.size());
+  lua_setfield(L, -2, "path");
+  lua_pop(L, 1);
 
   // Name the chunk by its file name: Lua shortens long paths to "...", and
   // doctor shows the full path anyway.

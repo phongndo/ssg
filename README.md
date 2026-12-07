@@ -31,7 +31,7 @@ src/core/             state, events, effects and the pure reducer (no OS calls)
 src/proto/            JSON-RPC: requests to commands, results to JSON
 src/record/           recordings of the reducer's events, for `ssg replay`
 src/ipc/              the unix socket server and client
-src/config/           the Lua config
+src/config/           the Lua config, and lua/tile.lua: the layouts, built in
 src/platform/         macOS: keyboard event tap, NSWorkspace, SkyLight
 src/daemon/           runs the reducer and performs its effects
 src/cli/              the command line, its output, `ssg bench` and `ssg replay`
@@ -80,7 +80,7 @@ ssg.bind("alt-quote", function()
 end)
 
 -- Put the focused window on the left half of its screen. The example config
--- has the full version, with gaps, the right half and a zoom toggle.
+-- has the full version (ssg.tile), with gaps, the other halves and zoom.
 ssg.bind("alt-shift-h", function()
   local w = ssg.focused()
   if not w then return end
@@ -113,25 +113,28 @@ as a mark, lasts until the config reloads. Commands a function issues run after
 it returns, in order. A command from a key or a hook that fails is logged
 (`ssg-mode log`).
 
-The example config fills the screen with each new ordinary window, as yabai's
-stack layout does:
+Layouts are written in Lua on these pieces. The ones that ship with ssg are
+in the `ssg.tile` module; each Desktop has its own:
+
+| Layout | |
+|---|---|
+| `stack` | each window that opens fills the screen; one you drag or resize goes back when you let go, as with yabai |
+| `bsp` | each window gets a tile: a new one splits a tile in two, the largest unless focus hasn't moved yet |
 
 ```lua
-ssg.on("window.created", function(w)
-  if managed(w) then put(w, 0, 0, 1, 1) end
-end)
+local tile = require("ssg.tile")
+tile.setup { layout = "stack", gap = 10, float = { "com.apple.systempreferences" } }
+ssg.bind("alt-slash", function() tile.layout("bsp") end)
+ssg.bind("alt-shift-h", function() tile.move("left") end)  -- snap left, or swap left
 ```
 
-It also sends a window you drag or resize with the mouse back home when you
-let go, as yabai does, unless you float it. To keep where you drag things, set
-`snap_back = false`; to float one window, press alt-shift-space (again sends it
-home); to float an app's windows always, list its bundle id in `always_float`.
-
-```lua
-ssg.on("window.changed", function(w)
-  if snap_back and managed(w) and w.home then set_frame(w, w.home) end
-end)
-```
+In bsp, drop a window on another to swap them, and drag an edge to resize. `tile.float()` keeps a window where you put it. Dialogs, panels,
+minimized and full-screen windows, and the apps listed in `float`, are left
+alone. Loading the config moves nothing, and `ssg reload` keeps each
+Desktop's layout. The module is [src/config/lua/tile.lua](src/config/lua/tile.lua);
+a module of your own beside `init.lua` loads with `require` too. The example
+config binds the rest: `tile.zoom`, `tile.cycle`, `tile.grow` and
+`tile.balance`.
 
 ## Permissions
 

@@ -217,6 +217,28 @@ Measured on macOS 27 (M-series, December 2026):
   - Measured with TextEdit: a dragged window was back home 24-25 ms after the
     release, a resized one 15-20 ms, timed by polling `ssg state` (a few ms
     per poll included).
+- **Layouts are Lua: `ssg.tile`.** The module ships inside the binary
+  (src/config/lua/tile.lua, embedded at build time and registered in
+  `package.preload`). A config's own folder is on `package.path`, so users can
+  write their own modules. Each Desktop on each display has a layout, also
+  when one Desktop spans every display ("Displays have separate Spaces"
+  off): each display lays out its own windows.
+  - **stack** fills the screen with each window that opens and sends a
+    dragged window home: the behaviour ssg had before layouts.
+  - **bsp** splits a tile along its long side for each new window: the
+    focused window's, if ssg still sees the previous window focused when the
+    new one appears, else the largest.
+  - **float**, per window or per app, keeps a window out of its layout.
+
+  The module owns the hooks. A window joins a layout when it opens, leaves
+  when it closes, is minimized, goes full screen or hides, and moves between
+  layouts when it changes Desktop. Letting go of a drag in bsp
+  swaps the window with the one under the pointer; dragging an edge moves
+  the split along that edge; any other drag goes back to the tile. Loading
+  moves nothing, and frame updates never arrange: only an open, close, state
+  change, key or drag end does. Each Desktop's layout is saved with
+  `store.set` after each change, so `ssg reload` keeps it. Tile edges are
+  rounded, not sizes, so neighbours never overlap by a point.
 - **Failures from keys and hooks are logged.** A command with no client to
   answer logs its failure code and message (ids, never titles); a superseded
   request is not a failure.
@@ -317,6 +339,12 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
   rather than guessed. A recording rotates only a regular file, and never
   truncates one it could not move aside; a daemon that cannot take the
   socket leaves the recording alone.
+- **Layouts are tested in the real Lua runtime** (src/config/tile_test.cpp)
+  against a simulated Mac, where frame commands land and `store.set` is
+  kept. A property test runs 60 random sequences of opens, closes, minimizes,
+  swaps, drags, grows, balances and layout switches, and checks after every
+  step that the tiled windows stay inside the screen, never overlap, and
+  cover it.
 - The tests run under AddressSanitizer and UndefinedBehaviorSanitizer (the
   `asan` preset) on macOS and Linux, and under ThreadSanitizer (`tsan`).
 - Replies never echo a client's raw bytes. Error messages quote at most a
@@ -334,6 +362,7 @@ and screens, bench and doctor. Next, in order:
   on the left and notes on the right, bound to a key or run from the CLI.
 - **An agent skill.** A skill file, like Rex's, that teaches agents ssg's CLI
   and `--json` output.
-- **Layers and layouts.** Splits, stacks across apps, floats, and the backdrop.
+- **More layouts.** bsp and stack ship in `ssg.tile`; next are
+  stacks across apps (tabs), and a preview while you drag.
 - **The rest of the agent surface.** An event stream with snapshot and diffs,
   `apply --plan`, and an MCP server.

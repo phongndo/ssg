@@ -226,8 +226,8 @@ TEST_CASE("a missing config says how to fix it") {
 
 namespace {
 
-// The window.frame commands among a call's commands; a function may issue
-// others too.
+// The window.frame commands among a call's commands: ssg.tile also saves its
+// layouts with store.set.
 std::vector<WindowFrame> frames(const std::vector<Command>& commands) {
   std::vector<WindowFrame> out;
   for (const auto& c : commands) {
@@ -242,8 +242,8 @@ TEST_CASE("the example config loads") {
   config::Runtime lua;
   auto bindings = lua.load(SSG_EXAMPLE_CONFIG);
   REQUIRE_MESSAGE(bindings, bindings.error());
-  CHECK(bindings->bindings.size() == 19);
-  CHECK(bindings->hooks.size() == 2);
+  CHECK(bindings->bindings.size() == 30);
+  CHECK(bindings->hooks.size() == 4);  // ssg.tile's
 }
 
 TEST_CASE("the example config snaps the focused window with window.frame") {
