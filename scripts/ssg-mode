@@ -1,0 +1,204 @@
+#!/bin/bash
+# Hands the app keys (summon, previous app, marks) between skhd and the ssg dev
+# build, and keeps the installed ssg up to date with this checkout.
+#
+#   ssg-mode on       build ssg, install it, run it under launchd, and take the
+#                     app keys from skhd
+#   ssg-mode off      stop ssg and give the app keys back to skhd
+#   ssg-mode update   rebuild and restart ssg (while on)
+#   ssg-mode status   who has the app keys, and ssg doctor
+#   ssg-mode log      follow ssg's log
+#
+# skhd's config loads its app keys from ~/.config/skhd/apps. Off, that is a
+# link to the skhd bindings; on, it is empty and ssg binds the keys instead.
+
+set -euo pipefail
+
+repo=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+uid=$(id -u)
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+
+bin="$HOME/.local/bin/ssg"
+label=dev.ssg
+plist="$HOME/Library/LaunchAgents/$label.plist"
+log="$HOME/Library/Logs/ssg.log"
+config="$config_home/ssg/init.lua"
+skhd_apps="$config_home/skhd/apps"
+
+say() { printf '%s\n' "$*"; }
+die() {
+  printf 'ssg-mode: %s\n' "$*" >&2
+  exit 1
+}
+
+loaded() { launchctl print "gui/$uid/$label" >/dev/null 2>&1; }
+skhd_label() { launchctl list | awk '$3 ~ /skhd/ { print $3; exit }'; }
+
+in_dev_shell() {
+  if [ -n "${IN_NIX_SHELL:-}" ]; then
+    "$@"
+  else
+    nix develop "$repo" -c "$@" 2> >(grep -v 'Git tree' >&2)
+  fi
+}
+
+build() {
+  say "building ssg (release) in $repo"
+  (cd "$repo" && in_dev_shell bash -c 'cmake --preset release >/dev/null && cmake --build --preset release')
+}
+
+# Install the build, signed so that macOS keeps ssg's Accessibility grant
+# across rebuilds: an ad-hoc signature changes with every build.
+install_binary() {
+  local identity tmp
+  identity=$(security find-identity -v -p codesigning |
+    awk -F'"' '/Apple Development|Developer ID Application/ { print $2; exit }')
+  mkdir -p "$(dirname "$bin")"
+  tmp=$(mktemp "$bin.XXXXXX")
+  cp "$repo/build/release/ssg" "$tmp"
+  chmod 755 "$tmp"  # mktemp makes it 0600
+  if [ -n "$identity" ]; then
+    codesign --force --sign "$identity" --identifier dev.ssg "$tmp"
+  else
+    codesign --force --sign - --identifier dev.ssg "$tmp"
+    say "warning: no code signing identity, so macOS asks for Accessibility again after each update"
+  fi
+  mv -f "$tmp" "$bin"
+  say "installed $bin"
+}
+
+restart_skhd() {
+  local skhd
+  skhd=$(skhd_label)
+  if [ -n "$skhd" ]; then
+    launchctl kickstart -k "gui/$uid/$skhd"
+  else
+    say "warning: skhd is not running under launchd; restart it yourself"
+  fi
+}
+
+skhd_loads_apps() { grep -q '^\.load "apps"' "$config_home/skhd/skhdrc" 2>/dev/null; }
+
+keys_to_ssg() {
+  rm -f "$skhd_apps"
+  printf '# ssg has the app keys (ssg-mode on); "ssg-mode off" gives them back.\n' >"$skhd_apps"
+  restart_skhd
+}
+
+keys_to_skhd() {
+  rm -f "$skhd_apps"
+  ln -s apps.skhd "$skhd_apps"
+  restart_skhd
+}
+
+write_plist() {
+  mkdir -p "$(dirname "$plist")" "$(dirname "$log")"
+  cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array><string>$bin</string><string>daemon</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+EOF
+}
+
+wait_for_ssg() {
+  for _ in $(seq 50); do
+    "$bin" ping >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+start_ssg() {
+  if loaded; then
+    launchctl kickstart -k "gui/$uid/$label"
+  else
+    launchctl bootstrap "gui/$uid" "$plist"
+  fi
+  wait_for_ssg
+}
+
+ask_for_accessibility() {
+  if "$bin" state --json | grep -q '"accessibility":false'; then
+    say ""
+    say "ssg needs Accessibility. In the window that opens, turn on ssg; the keys"
+    say "start working as soon as you do."
+    open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+  fi
+}
+
+case "${1:-}" in
+  on)
+    skhd_loads_apps ||
+      die "skhd binds the app keys itself; switch to the nix-config that loads them from skhd/apps first (hm)"
+    build
+    install_binary
+    ln -sfn "$repo/scripts/ssg-mode" "$HOME/.local/bin/ssg-mode"
+    if [ ! -e "$config" ]; then
+      mkdir -p "$(dirname "$config")"
+      cp "$repo/examples/init.lua" "$config"
+      say "wrote $config from examples/init.lua"
+    fi
+    keys_to_ssg
+    write_plist
+    if ! start_ssg; then
+      # Never leave the app keys with nobody.
+      launchctl bootout "gui/$uid/$label" 2>/dev/null || true
+      rm -f "$plist"
+      keys_to_skhd
+      die "ssg did not start, so skhd has the app keys again; see $log"
+    fi
+    say "ssg is on: it has the app keys, and skhd keeps the rest"
+    "$bin" doctor || true
+    ask_for_accessibility
+    ;;
+  off)
+    if loaded; then launchctl bootout "gui/$uid/$label"; fi
+    rm -f "$plist"
+    if skhd_loads_apps; then keys_to_skhd; fi
+    say "ssg is off: skhd has the app keys again"
+    ;;
+  update)
+    build
+    install_binary
+    if loaded; then
+      launchctl kickstart -k "gui/$uid/$label"
+      wait_for_ssg || die "ssg did not restart; see $log, or \`ssg-mode off\` to give skhd the keys"
+      say "ssg restarted with the new build"
+      "$bin" doctor || true
+    else
+      say "ssg is off; \`ssg-mode on\` starts it"
+    fi
+    ;;
+  status)
+    if loaded; then say "ssg: on (launchd $label)"; else say "ssg: off"; fi
+    if ! skhd_loads_apps; then
+      say "app keys: skhd (its skhdrc binds them itself, so ssg-mode cannot switch them yet)"
+    elif [ -L "$skhd_apps" ]; then
+      say "app keys: skhd"
+    elif [ -e "$skhd_apps" ]; then
+      say "app keys: ssg"
+    else
+      say "app keys: nobody (no $skhd_apps)"
+    fi
+    if loaded; then "$bin" doctor || true; fi
+    ;;
+  log)
+    exec tail -n 40 -f "$log"
+    ;;
+  *)
+    sed -n '2,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+    exit 2
+    ;;
+esac

@@ -78,6 +78,25 @@ answers only your own user. Anything your config starts (Lua's `os.execute`,
 `io.popen`) runs with ssg's Accessibility grant, so treat `init.lua` like your
 shell profile: only you should be able to write it.
 
+## Trying it in place of skhd's app keys
+
+`scripts/ssg-mode` hands the app keys (summon, previous app, marks) between skhd
+and the dev build. It needs an skhdrc that loads those keys from
+`~/.config/skhd/apps` (`.load "apps"`).
+
+```sh
+ssg-mode on        # build, install to ~/.local/bin/ssg (signed), run under launchd, take the keys
+ssg-mode update    # after changing the code: rebuild and restart
+ssg-mode status    # who has the keys, plus ssg doctor
+ssg-mode log       # follow ~/Library/Logs/ssg.log
+ssg-mode off       # stop ssg; skhd has the keys again
+```
+
+The first `ssg-mode on` copies [examples/init.lua](examples/init.lua) to
+`~/.config/ssg/init.lua` if you have no config yet, and opens the Accessibility
+settings for you to turn ssg on. ssg is signed with your development
+certificate, so the grant survives rebuilds.
+
 ## License
 
 [MIT](LICENSE). Lua is MIT too; see [third_party/lua/LICENSE](third_party/lua/LICENSE).
