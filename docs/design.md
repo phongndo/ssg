@@ -218,7 +218,7 @@ Measured on macOS 27 (M-series, December 2026):
     release, a resized one 15-20 ms, timed by polling `ssg state` (a few ms
     per poll included).
 - **Layouts are Lua: `ssg.tile`.** The module ships inside the binary
-  (src/config/lua/tile.lua, embedded at build time and registered in
+  (src/config/lua/ssg/tile.lua, embedded at build time and registered in
   `package.preload`). A config's own folder is on `package.path`, so users can
   write their own modules. Each Desktop on each display has a layout, also
   when one Desktop spans every display ("Displays have separate Spaces"

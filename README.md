@@ -31,7 +31,7 @@ src/core/             state, events, effects and the pure reducer (no OS calls)
 src/proto/            JSON-RPC: requests to commands, results to JSON
 src/record/           recordings of the reducer's events, for `ssg replay`
 src/ipc/              the unix socket server and client
-src/config/           the Lua config, and lua/tile.lua: the layouts, built in
+src/config/           the Lua config, and lua/ssg/tile.lua: the layouts, built in
 src/platform/         macOS: keyboard event tap, NSWorkspace, SkyLight
 src/daemon/           runs the reducer and performs its effects
 src/cli/              the command line, its output, `ssg bench` and `ssg replay`
@@ -128,13 +128,28 @@ ssg.bind("alt-slash", function() tile.layout("bsp") end)
 ssg.bind("alt-shift-h", function() tile.move("left") end)  -- snap left, or swap left
 ```
 
-In bsp, drop a window on another to swap them, and drag an edge to resize. `tile.float()` keeps a window where you put it. Dialogs, panels,
-minimized and full-screen windows, and the apps listed in `float`, are left
-alone. Loading the config moves nothing, and `ssg reload` keeps each
-Desktop's layout. The module is [src/config/lua/tile.lua](src/config/lua/tile.lua);
+In bsp, drop a window on another to swap them, and drag an edge to resize.
+`tile.float()` keeps a window where you put it. Dialogs, panels, minimized
+and full-screen windows, and the apps listed in `float`, are left alone. Loading the config moves nothing, and `ssg reload` keeps each
+Desktop's layout. The module is [src/config/lua/ssg/tile.lua](src/config/lua/ssg/tile.lua);
 a module of your own beside `init.lua` loads with `require` too. The example
 config binds the rest: `tile.zoom`, `tile.cycle`, `tile.grow` and
 `tile.balance`.
+
+### Editor support
+
+[src/config/lua/meta/ssg.lua](src/config/lua/meta/ssg.lua) describes the
+`ssg` API for lua-language-server, and `ssg.tile` carries its own types, so an
+editor completes and checks your config: a misspelled method, hook or field
+is flagged as you type. Point the server at them with a `.luarc.json` beside
+`init.lua`:
+
+```json
+{
+  "runtime.version": "Lua 5.4",
+  "workspace.library": ["/path/to/ssg/src/config/lua"]
+}
+```
 
 ## Permissions
 

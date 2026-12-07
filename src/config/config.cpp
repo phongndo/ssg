@@ -21,7 +21,7 @@
 
 namespace ssg::config {
 
-extern const std::string_view kTileLua;  // lua/tile.lua, embedded at build time
+extern const std::string_view kTileLua;  // lua/ssg/tile.lua, embedded at build time
 namespace {
 
 // Lua is built as C++, so its errors unwind as exceptions and destructors

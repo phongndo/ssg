@@ -21,6 +21,17 @@
 -- press a key, or when you let go of a drag. The layouts are kept with
 -- store.set, so `ssg reload` keeps them; restarting ssg starts afresh.
 
+---@alias ssg.tile.Name "stack"|"bsp"
+---@alias ssg.tile.Dir "left"|"right"|"up"|"down"
+
+---@class ssg.tile.Options
+---@field layout? ssg.tile.Name for Desktops you have not set
+---@field gap? number points around and between windows
+---@field float? string[] bundle ids whose windows always float
+---@field snap_back? boolean in stack, a dragged window goes back
+---@field step? number how much tile.grow changes a split
+
+---@class ssg.tile
 local M = {}
 
 local opts = {
@@ -38,6 +49,18 @@ local STORE = "ssg.tile"
 --                   zoomed = id }
 --   floating[id] = true, unzoomed[id] = frame
 local S = { spaces = {}, floating = {}, unzoomed = {} }
+
+---@alias ssg.tile.Ids table<integer, ssg.Window> windows on screen, by id
+
+---@class ssg.tile.Layout
+---@field add fun(ws: table, id: integer, near: integer?, area: ssg.Rect)
+---@field remove fun(ws: table, id: integer)
+---@field arrange fun(ws: table, ids: ssg.tile.Ids, area: ssg.Rect): table<integer, ssg.Rect>
+---@field swap fun(ws: table, a: integer, b: integer)
+---@field grow fun(ws: table, id: integer, delta: number, ids: ssg.tile.Ids)
+---@field resize fun(ws: table, id: integer, target: ssg.Rect, frame: ssg.Rect, area: ssg.Rect, ids: ssg.tile.Ids)
+
+---@type table<string, ssg.tile.Layout>
 local layouts = {}  -- by name; filled in below
 
 -- Saving --------------------------------------------------------------------
@@ -279,7 +302,7 @@ bsp.add = function(ws, id, near, area)
   -- Split the tile of the window it opens by, else the largest tile.
   local target = near and find_leaf(ws.tree, near)
   if not target then
-    local best = 0
+    local best = -1
     for leaf_id, r in pairs(frames) do
       if r.w * r.h > best then
         best = r.w * r.h
@@ -287,6 +310,7 @@ bsp.add = function(ws, id, near, area)
       end
     end
   end
+  if not target then return end
   local r = frames[target.id] or area
   target.dir = r.w >= r.h and "h" or "v"
   target.ratio = 0.5
@@ -380,7 +404,11 @@ M.layouts = layouts
 
 -- Arranging -----------------------------------------------------------------
 
--- The frames a Desktop's layout gives its windows on screen, and the area.
+-- The frames a Desktop's layout gives its windows on screen, the area, and
+-- the windows; nothing if ssg does not know the Desktop or its display.
+---@return table<integer, ssg.Rect>? frames
+---@return ssg.Rect? area
+---@return ssg.tile.Ids? ids
 local function compute(key)
   local ws, s = S.spaces[key], screen_for(key)
   if not ws or not s then return nil end
@@ -404,7 +432,7 @@ end
 -- resized into place is set anyway, so ssg records it as its home.
 local function arrange(key, only)
   local frames, _, ids = compute(key)
-  if not frames then return end
+  if not frames or not ids then return end
   for id, r in pairs(frames) do
     local w = ids[id]
     local placed = w and w.home and same(w.frame, r) and same(w.home, r)
@@ -412,7 +440,9 @@ local function arrange(key, only)
   end
 end
 
--- Which Desktop's order holds a window.
+-- Which Desktop's order holds a window: its key and table.
+---@return string? key
+---@return table? ws
 local function holder(id)
   for key, ws in pairs(S.spaces) do
     if index_of(ws.order, id) then return key, ws end
@@ -455,7 +485,7 @@ end
 local function on_closed(w)
   S.floating[w.id], S.unzoomed[w.id] = nil, nil
   local key, ws = holder(w.id)
-  if key then
+  if key and ws then
     leave(key, ws, w.id)
     if ws.layout ~= "stack" then arrange(key) end
   end
@@ -488,8 +518,8 @@ local function on_changed(w)
     return
   end
   local frames, area, ids = compute(key)
-  local target = frames and frames[w.id]
-  if not target then return end
+  if not frames or not area or not ids or not frames[w.id] then return end
+  local target = frames[w.id]
   -- Where the window really was: an app may have clamped it to a size of its
   -- own (a minimum, or whole terminal cells), and that is not a resize.
   local before = w.home or target
@@ -502,7 +532,7 @@ local function on_changed(w)
     for id, r in pairs(frames) do
       if id ~= w.id and contains(r, p.x, p.y) then
         local a, b = index_of(ws.order, w.id), index_of(ws.order, id)
-        ws.order[a], ws.order[b] = ws.order[b], ws.order[a]
+        if a and b then ws.order[a], ws.order[b] = ws.order[b], ws.order[a] end
         layouts[ws.layout].swap(ws, w.id, id)
         break
       end
@@ -514,6 +544,8 @@ end
 
 -- Setup and actions ---------------------------------------------------------
 
+---@param options? ssg.tile.Options
+---@return ssg.tile
 function M.setup(options)
   for k, v in pairs(options or {}) do opts[k] = v end
   if not layouts[opts.layout] then error("ssg.tile: no layout '" .. tostring(opts.layout) .. "'", 2) end
@@ -528,12 +560,14 @@ function M.setup(options)
 end
 
 -- The layout of the Desktop you are on: "stack" or "bsp".
+---@return ssg.tile.Name
 function M.layout_of()
   local key = current_key()
   return key and (S.spaces[key] or {}).layout or opts.layout
 end
 
 -- Gives the Desktop you are on a layout, and lays its windows out.
+---@param name ssg.tile.Name
 function M.layout(name)
   if not layouts[name] then error("ssg.tile: no layout '" .. tostring(name) .. "'", 2) end
   local key = current_key()
@@ -556,6 +590,7 @@ function M.layout(name)
 end
 
 -- The next window on this Desktop, in layout order (dir 1 or -1).
+---@param dir 1|-1
 function M.cycle(dir)
   local w = ssg.focused()
   local key = current_key()
@@ -604,6 +639,7 @@ end
 -- Focuses the window beside the focused one, in a direction. In stack every
 -- window fills the screen, so none is beside another: it cycles instead,
 -- right and down to the next, left and up to the previous.
+---@param dir ssg.tile.Dir
 function M.focus(dir)
   local o = neighbor(dir)
   if o then
@@ -615,6 +651,10 @@ end
 
 -- Snaps the focused window to a cell of its screen: fractions of the area
 -- beside the menu bar and Dock. In stack this is where it stays.
+---@param fx number
+---@param fy number
+---@param fw number
+---@param fh number
 function M.snap(fx, fy, fw, fh)
   local w = ssg.focused()
   if not w then return end
@@ -630,6 +670,7 @@ end
 -- In stack, snaps the focused window to that half of the screen; in bsp,
 -- swaps it with the window on that side.
 local halves = { left = { 0, 0, 0.5, 1 }, right = { 0.5, 0, 0.5, 1 }, up = { 0, 0, 1, 0.5 }, down = { 0, 0.5, 1, 0.5 } }
+---@param dir ssg.tile.Dir
 function M.move(dir)
   local w = ssg.focused()
   if not w then return end
@@ -688,7 +729,7 @@ function M.float()
   else
     S.floating[w.id] = true
     local old, ws = holder(w.id)
-    if old then
+    if old and ws then
       leave(old, ws, w.id)
       if ws.layout ~= "stack" then arrange(old) end
     end
@@ -697,6 +738,7 @@ function M.float()
 end
 
 -- Grows the focused window's share by `delta` (opts.step if not given).
+---@param delta? number
 function M.grow(delta)
   local w = ssg.focused()
   if not w or not managed(w) then return end

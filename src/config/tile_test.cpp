@@ -1,4 +1,4 @@
-// Tests for lua/tile.lua, the layouts that ship inside ssg: the module runs
+// Tests for lua/ssg/tile.lua, the layouts that ship inside ssg: the module runs
 // in the real Lua runtime against a simulated Mac whose windows go where the
 // module's window.frame commands put them.
 

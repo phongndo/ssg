@@ -1,11 +1,11 @@
 # The Lua config, and the Lua modules that ship inside ssg (lua/).
-set(SSG_TILE_LUA ${CMAKE_CURRENT_SOURCE_DIR}/lua/tile.lua)
+set(SSG_TILE_LUA ${CMAKE_CURRENT_SOURCE_DIR}/lua/ssg/tile.lua)
 add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tile_lua.cpp
   COMMAND ${CMAKE_COMMAND} -DIN=${SSG_TILE_LUA} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/tile_lua.cpp -P
           ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
   DEPENDS ${SSG_TILE_LUA} ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
-  COMMENT "Embedding lua/tile.lua")
+  COMMENT "Embedding lua/ssg/tile.lua")
 
 add_library(ssg_config config.cpp ${CMAKE_CURRENT_BINARY_DIR}/tile_lua.cpp)
 target_link_libraries(ssg_config PUBLIC ssg_core PRIVATE ssg_proto ssg_options ssg_lua)
