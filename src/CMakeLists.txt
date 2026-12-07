@@ -7,3 +7,10 @@ add_subdirectory(config)    # the Lua config
 if(APPLE)
   add_subdirectory(platform)  # macOS: event tap, NSWorkspace, SkyLight
 endif()
+add_subdirectory(daemon)    # runs the reducer and performs its effects
+add_subdirectory(cli)       # libssg: the command line, behind include/ssg/ssg.hpp
+
+# The ssg binary: the client everywhere, and the daemon on macOS.
+add_executable(ssg main.cpp)
+target_link_libraries(ssg PRIVATE libssg ssg_options)
+set_target_properties(ssg PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})

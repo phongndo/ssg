@@ -1,0 +1,83 @@
+# ssg
+
+A fast, headless, keyboard-driven window manager for macOS, scriptable from Lua,
+the shell and agents. It works with System Integrity Protection on.
+
+v0.1 handles switching apps: summon an app by key, return to the previous
+one, and mark an app to come back to. Tiling and layers come next; see
+[docs/design.md](docs/design.md).
+
+## Build
+
+```sh
+nix develop                     # or direnv; the shell works on macOS and Linux
+cmake --preset release && cmake --build --preset release
+ctest --preset asan             # after building the asan preset (tsan works the same)
+```
+
+On Linux, `-DSSG_FUZZ=ON` adds `ssg_proto_fuzz`, a libFuzzer target for the
+request and reply parsers.
+
+Builds on Linux produce the client and run every test. The daemon is macOS only.
+
+## Layout
+
+```
+include/ssg/ssg.hpp   libssg's interface: ssg::run, all the binary calls
+src/main.cpp          the binary: hands its arguments to libssg
+src/core/             state, events, effects and the pure reducer (no OS calls)
+src/proto/            JSON-RPC: requests to commands, results to JSON
+src/ipc/              the unix socket server and client
+src/config/           the Lua config
+src/platform/         macOS: keyboard event tap, NSWorkspace, SkyLight
+src/daemon/           runs the reducer and performs its effects
+src/cli/              the command line, its output and `ssg bench`
+third_party/lua/      Lua 5.4, compiled as C++
+```
+
+Each module keeps its tests beside its code (`*_test.cpp`) and has its own
+`CMakeLists.txt`. [docs/design.md](docs/design.md) explains how they fit.
+
+## Use
+
+```sh
+ssg daemon                      # runs in the foreground; Ctrl-C stops it
+ssg doctor                      # permissions, event tap, config
+ssg summon md.obsidian          # md.obsidian in front in 3.9 ms (via activate)
+ssg focus.previous
+ssg mark.set work && ssg mark.jump work
+ssg state                       # everything ssg knows, as JSON
+ssg reload                      # after editing the config
+ssg bench com.apple.finder md.obsidian -n 50
+```
+
+- **Output.** Every method takes `--json` and prints the raw result.
+- **Exit codes.** 1 means the command failed and 3 means the daemon is not
+  running.
+- **Raw requests.** `ssg call <method> '<json params>'` sends a request as is.
+
+The config is `~/.config/ssg/init.lua`, or `$SSG_CONFIG` if set.
+[examples/init.lua](examples/init.lua) is a starting point:
+
+```lua
+ssg.bind("alt-o", "summon", { app = "md.obsidian" })
+ssg.bind("alt-q", "focus.previous")
+```
+
+## Permissions
+
+The daemon needs Accessibility, for its keyboard event tap. Started from a
+terminal, it runs on the terminal's grant, and `ssg doctor` says which app's.
+Started by launchd, it needs a grant of its own. macOS ties that grant to the
+binary, so after a rebuild to a new path, macOS asks again.
+
+## Security
+
+ssg holds Accessibility, so it can read keys and drive every app. Its socket
+answers only your own user. Anything your config starts (Lua's `os.execute`,
+`io.popen`) runs with ssg's Accessibility grant, so treat `init.lua` like your
+shell profile: only you should be able to write it.
+
+## License
+
+[MIT](LICENSE). Lua is MIT too; see [third_party/lua/LICENSE](third_party/lua/LICENSE).

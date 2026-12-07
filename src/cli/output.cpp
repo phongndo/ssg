@@ -1,0 +1,59 @@
+// How each method's result prints for people. --json prints it raw instead.
+
+#include <format>
+#include <print>
+
+#include "cli/cli.hpp"
+
+namespace ssg::cli {
+
+double number(const glz::generic& v, std::string_view key) {
+  return v.contains(key) && v[key].is_number() ? v[key].get<double>() : 0.0;
+}
+std::string text(const glz::generic& v, std::string_view key) {
+  return v.contains(key) && v[key].is_string() ? v[key].get<std::string>() : std::string();
+}
+
+// Prints a result for people. Anything without a custom form prints as JSON.
+void print_result(std::string_view method, const std::string& result) {
+  glz::generic v;
+  if (glz::read_json(v, result)) {
+    std::println("{}", result);
+    return;
+  }
+  if (method == "ping") {
+    std::println("ssg {} is running", text(v, "version"));
+  } else if (method == "summon" || method == "focus.previous" || method == "mark.jump") {
+    if (text(v, "via") == "none") {
+      std::println("{} is already in front", text(v, "app"));
+    } else {
+      std::println("{} in front in {:.1f} ms (via {})", text(v, "app"), number(v, "latency_ms"), text(v, "via"));
+    }
+  } else if (method == "wait.front") {
+    std::println("{} in front after {:.1f} ms", text(v, "app"), number(v, "latency_ms"));
+  } else if (method == "mark.set") {
+    std::println("marked {} as '{}'", text(v["app"], "bundle_id"), text(v, "name"));
+  } else if (method == "reload") {
+    std::println("loaded {} bindings", number(v, "bindings"));
+  } else if (method == "doctor") {
+    auto& caps = v["caps"];
+    auto line = [](bool ok, std::string_view what) { std::println("  {} {}", ok ? "ok  " : "FAIL", what); };
+    std::println("ssg {}", text(v, "version"));
+    line(caps["accessibility"].get<bool>(), "Accessibility granted");
+    line(caps["event_tap"].get<bool>(), "keyboard event tap running");
+    line(!caps["secure_input"].get<bool>(), "Secure Input off");
+    line(caps["skylight_front"].get<bool>(), "SkyLight front-process fallback available");
+    line(caps["under_launchd"].get<bool>(),
+         std::format("own permissions (running under {})", text(caps, "permission_owner")));
+    auto& cfg = v["config"];
+    line(cfg["loaded"].get<bool>() && text(cfg, "error").empty(),
+         std::format("config {} ({} bindings)", text(cfg, "path"), number(cfg, "bindings")));
+    auto& findings = v["findings"].get_array();
+    if (!findings.empty()) std::println("");
+    for (auto& f : findings) std::println("- {}", f.get<std::string>());
+  } else {
+    std::println("{}", proto::pretty(result));
+  }
+}
+
+}  // namespace ssg::cli
