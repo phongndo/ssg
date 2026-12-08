@@ -71,8 +71,12 @@ socket ─▶ │ IPC server   │ ───────────▶ │     
   whole or not at all: a Lua error names the file and line and keeps the config
   that last loaded, functions included. Lua that runs too long (a second for a
   config, 200 ms for a key's function) is stopped; a blocking call such as
-  `os.execute` is not. `require` loads Lua files only: ssg is built without
-  `dlopen`, so no native code enters the daemon.
+  `os.execute` can keep the queue busy. At most 16 events retain snapshots
+  for Lua at once. When those slots fill, ssg logs the overload and skips the
+  callbacks of newly arriving events until a slot opens. All hooks for one
+  event share a slot. Reloads have a separate limit of 16 outstanding loads.
+  An excess request gets a `busy` reply. `require` loads Lua files only:
+  ssg is built without `dlopen`, so no native code enters the daemon.
 - **Primitives over features.** ssg provides small pieces and Lua composes
   them. A key binds to a command or to a Lua function; a function reads
   `ssg.front()` and `ssg.apps()`, a snapshot taken when the key was pressed,

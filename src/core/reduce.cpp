@@ -479,6 +479,10 @@ class Reducer {
   }
 
   void command(const Reload&, const std::optional<ReplyTo>& from) {
+    if (s_.reloads.size() >= kMaxPendingReloads) {
+      reply(from, Failure{"busy", "too many config reloads are waiting for Lua"});
+      return;
+    }
     s_.reloads.push_back(from);
     fx_.push_back(LoadConfig{s_.config.path});
   }

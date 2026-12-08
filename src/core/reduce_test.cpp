@@ -804,6 +804,23 @@ TEST_CASE("overlapping reloads are each answered by the load they started") {
   CHECK(h.state.reloads.empty());
 }
 
+TEST_CASE("a stalled Lua queue refuses excess reloads and accepts more after a load finishes") {
+  Harness h;
+  for (std::size_t i = 0; i < kMaxPendingReloads; ++i) {
+    h.request(Reload{}, std::to_string(i));
+    h.only<LoadConfig>();
+  }
+  h.request(Reload{}, "over");
+  CHECK(h.reply<Failure>().code == "busy");
+  CHECK(h.only<Reply>().to.id == "over");
+  CHECK(h.all<LoadConfig>().empty());
+  h.feed(ConfigFailed{"failed", h.now});
+  CHECK(h.only<Reply>().to.id == "0");
+  h.request(Reload{}, "next");
+  h.only<LoadConfig>();
+  CHECK(h.state.reloads.size() == kMaxPendingReloads);
+}
+
 TEST_CASE("doctor reports what needs attention") {
   Harness h;
   h.state.caps = {};

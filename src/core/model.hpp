@@ -238,6 +238,8 @@ struct PendingSummon {
 
 // More wait.front requests than this at once are refused as busy.
 inline constexpr std::size_t kMaxWaits = 1024;
+// Bound the queued loads and request IDs while a native Lua call is blocked.
+inline constexpr std::size_t kMaxPendingReloads = 16;
 
 // A window frame being set. The platform answers each MoveWindow with exactly
 // one WindowFramed, so this always resolves: on that answer, at its deadline,

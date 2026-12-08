@@ -24,6 +24,7 @@
 
 #include "config/config.hpp"
 #include "core/reduce.hpp"
+#include "daemon/lua_snapshots.hpp"
 #include "ipc/ipc.hpp"
 #include "platform/mac.hpp"
 #include "record/record.hpp"
@@ -146,6 +147,13 @@ class Daemon {
     state_ = std::move(step.state);
     check(event);
     if (std::holds_alternative<ConfigLoaded>(event) || std::holds_alternative<Started>(event)) publish_chords();
+    if (std::ranges::any_of(step.effects, [](const Effect& e) { return std::holds_alternative<CallLua>(e); })) {
+      snapshot_ = snapshots_.capture([this] { return world(); });
+      if (!snapshot_ && !lua_overloaded_) {
+        platform::log(Log::Level::Error, "Lua is behind; skipping key and hook callbacks until a snapshot is free");
+      }
+      lua_overloaded_ = !snapshot_;
+    }
     for (auto& effect : step.effects) std::visit([this](auto& e) { perform(e); }, effect);
     snapshot_.reset();
   }
@@ -210,13 +218,6 @@ class Daemon {
             state_.homes, state_.pointer_x, state_.pointer_y, state_.store};
   }
 
-  // The world as this event left it, made once for all the hooks the event
-  // runs: an app quitting runs one per window, and each copy holds the store.
-  std::shared_ptr<const config::World> snapshot() {
-    if (!snapshot_) snapshot_ = std::make_shared<const config::World>(world());
-    return snapshot_;
-  }
-
   void perform(const LoadConfig& e) {
     on_lua([this, path = e.path] {
       // Read the world only now, on the main queue: Lua jobs queued before
@@ -243,7 +244,8 @@ class Daemon {
   }
 
   void perform(const CallLua& e) {
-    on_lua([this, fn = e.function, window = e.window, gone = e.gone, w = snapshot()] {
+    if (!snapshot_) return;
+    on_lua([this, fn = e.function, window = e.window, gone = e.gone, w = snapshot_] {
       auto commands = lua_->call(fn, *w, std::chrono::milliseconds(200), window, gone);
       platform::on_main([this, result = std::move(commands)] {
         if (!result) {
@@ -320,8 +322,10 @@ class Daemon {
   bool broken_ = false;  // an invariant is broken and has been logged
   DaemonOptions options_;
   dispatch_queue_t lua_queue_;
-  std::unique_ptr<config::Runtime> lua_;           // used on lua_queue_ only
-  std::shared_ptr<const config::World> snapshot_;  // see snapshot()
+  std::unique_ptr<config::Runtime> lua_;  // used on lua_queue_ only
+  LuaSnapshots snapshots_;
+  std::shared_ptr<const config::World> snapshot_;  // shared by every callback for the current event
+  bool lua_overloaded_ = false;
   std::vector<dispatch_source_t> signal_sources_;
   platform::Post post_;
   State state_;
