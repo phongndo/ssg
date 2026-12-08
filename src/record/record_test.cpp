@@ -78,7 +78,6 @@ TEST_CASE("every event type survives a recording, and titles do not") {
   // Where you clicked is left out, as titles are.
   CHECK(record::line(events[11]).find("12.5") == std::string::npos);
   CHECK(record::line(events[12]).find(R"("space":9)") != std::string::npos);
-  CHECK(record::line(events[16]).find(R"("value":"{}")") != std::string::npos);
 
   auto loaded = record::parse(record::line(events[18]));
   REQUIRE(loaded);
@@ -95,13 +94,35 @@ TEST_CASE("a damaged line is an error, not a guess") {
       R"({"type":"ConfigLoaded","bindings":[{"chord":{"keycode":1,"mods":0},"source":"x"}],"hooks":[],"at":0})"));
 }
 
+TEST_CASE("recordings redact store values from scripts, requests and bindings while preserving deletions") {
+  for (const std::string value : {"a private title", ""}) {
+    StoreSet set{"mark", value};
+    const Binding binding{{0x1F, kAlt}, set, "init.lua:1"};
+    for (const Event& event : std::vector<Event>{ScriptCommand{set, {}}, RequestReceived{{1, "1"}, set, {}},
+                                                 ConfigLoaded{{binding}, {}, {}}}) {
+      const std::string line = record::line(event);
+      CHECK(line.find("a private title") == std::string::npos);
+      auto back = record::parse(line);
+      REQUIRE_MESSAGE(back, back.error());
+      const Command* command = nullptr;
+      if (auto* script = std::get_if<ScriptCommand>(&*back)) command = &script->command;
+      if (auto* request = std::get_if<RequestReceived>(&*back)) command = &request->command;
+      if (auto* config = std::get_if<ConfigLoaded>(&*back)) command = &std::get<Command>(config->bindings.at(0).action);
+      REQUIRE(command);
+      const auto& redacted = std::get<StoreSet>(*command);
+      CHECK(redacted.key == set.key);
+      CHECK(redacted.value.empty() == value.empty());
+    }
+  }
+}
+
 TEST_CASE("a recording escapes control characters and replays only named events") {
-  Event stored = RequestReceived{{3, "9"}, StoreSet{"k", std::string("a\0b\x01", 4)}, Time{1}};
-  std::string text = record::line(stored);
+  const std::string message("a\0b\x01", 4);
+  std::string text = record::line(ConfigFailed{message, Time{1}});
   CHECK(text.find('\0') == std::string::npos);
   auto back = record::parse(text);
   REQUIRE_MESSAGE(back, back.error());
-  CHECK(std::get<StoreSet>(std::get<RequestReceived>(*back).command).value == std::string("a\0b\x01", 4));
+  CHECK(std::get<ConfigFailed>(*back).error == message);
 
   CHECK_FALSE(record::parse("{}"));
   CHECK_FALSE(record::parse(R"({"pid":10,"at":1})"));

@@ -93,9 +93,12 @@ std::expected<Event, std::string> from_recorded(RecordedEvent&& recorded) {
       std::move(recorded));
 }
 
-// What a recording leaves out: window titles, and where the pointer was.
-// Replay does not need either: only Lua reads them, and Lua's results reach
-// the reducer as events of their own.
+// Lua may store a window title or other private text. The reducer only
+// distinguishes setting a value from deleting it; Lua's results are recorded.
+void redact_store(Command& command) {
+  if (auto* set = std::get_if<StoreSet>(&command); set && !set->value.empty()) set->value = "<redacted>";
+}
+
 void blank_private(Event& event) {
   if (auto* p = std::get_if<PointerChanged>(&event)) {
     p->x = 0;
@@ -106,6 +109,14 @@ void blank_private(Event& event) {
     u->window.title.clear();
   } else if (auto* f = std::get_if<WindowFramed>(&event); f && f->window) {
     f->window->title.clear();
+  } else if (auto* script = std::get_if<ScriptCommand>(&event)) {
+    redact_store(script->command);
+  } else if (auto* request = std::get_if<RequestReceived>(&event)) {
+    redact_store(request->command);
+  } else if (auto* config = std::get_if<ConfigLoaded>(&event)) {
+    for (auto& binding : config->bindings) {
+      if (auto* command = std::get_if<Command>(&binding.action)) redact_store(*command);
+    }
   }
 }
 

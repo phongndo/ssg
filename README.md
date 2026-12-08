@@ -203,10 +203,12 @@ runs it through the same reducer and checks ssg's invariants after every
 event; `--trace` lists each event and what it caused.
 
 A recording holds the running apps (bundle ids and paths), window ids and
-frames, screens, the config's path and any error loading it, the commands
-you ran with their parameters, the bound keys you pressed and when you
-clicked. It holds no window titles, no keys that are not bound, and no
-pointer positions. `ssg-mode record off` stops it.
+frames, screens, the config's path and any error loading it, commands and
+their parameters, bound key presses and click times. The recorder blanks
+window title fields and pointer coordinates and redacts `store.set` values,
+including values supplied by Lua and key bindings. Store keys, other command
+parameters and error messages can contain text supplied by your config.
+`ssg-mode record off` stops recording.
 
 ## License
 

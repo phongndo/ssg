@@ -1,12 +1,8 @@
 #pragma once
 
-// Recordings: the events a daemon's reducer saw, one JSON object per line,
-// so a run can be replayed exactly. A recording starts with the daemon, at
-// its Started event; Lua results and timers arrive as events, so replaying
-// the file through reduce() reproduces every state the daemon was in.
-//
-// Window titles are left out: a recording says which apps and windows
-// existed, where, and which bound keys were pressed, but not what was in them.
+// A recording begins at Started and holds the reducer's events, one JSON
+// object per line. Title fields, pointer coordinates and store values are
+// redacted. Lua results and timer events let replay check reducer decisions.
 
 #include <expected>
 #include <string>
@@ -16,7 +12,7 @@
 
 namespace ssg::record {
 
-// One line for `event`, without its trailing newline. Titles are blanked.
+// One redacted line for `event`, without its trailing newline.
 std::string line(const Event& event);
 
 // The event a line holds.

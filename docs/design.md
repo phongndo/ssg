@@ -332,14 +332,13 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
   launch was left out of the recency order. Live traces show macOS reporting
   the launch first, but events from different sources can arrive in any
   order, so the reducer now handles both.
-- **Recordings.** `ssg daemon --record FILE` writes every event the reducer
-  sees as a JSON line, without window titles or pointer positions (only Lua
-  reads those, and Lua's results are recorded as events of their own), with
-  control characters escaped; `ssg replay FILE` runs them
-  through the reducer and checks the invariants, so a bug seen live can be
-  replayed and stepped through. Lua results and timers reach the reducer as
-  events, so a replay passes through the same states. Every event type
-  round-trips in the tests, and a line without a known `type` is refused
+- **Recordings.** `ssg daemon --record FILE` writes each reducer event as a
+  JSON line. It blanks title fields and pointer coordinates and replaces
+  nonempty store values with a marker. An empty value still deletes its key.
+  Other command arguments and error messages retain their text, with control
+  characters escaped. Lua results and timers arrive as separate events, so
+  `ssg replay FILE` can check reducer decisions with those fields redacted.
+  Every event type round-trips in the tests, and a line without a known `type` is refused
   rather than guessed. A recording rotates only a regular file, and never
   truncates one it could not move aside; a daemon that cannot take the
   socket leaves the recording alone.

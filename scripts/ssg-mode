@@ -206,7 +206,7 @@ case "${1:-}" in
       say "ssg restarted without recording"
     else
       say "ssg restarted, recording every event to $recording"
-      say "window titles are left out; \`ssg replay $recording\` checks it, \`ssg-mode record off\` stops"
+      say "title fields and store values are redacted; \`ssg replay $recording\` checks it, \`ssg-mode record off\` stops"
     fi
     ;;
   *)
