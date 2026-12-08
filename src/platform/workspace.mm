@@ -122,8 +122,12 @@ Capabilities probe(bool prompt) {
 
 void log(Log::Level level, std::string_view message) {
   std::string text(message);
-  os_log_with_type(logger(), level == Log::Level::Error ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_DEFAULT, "%{public}s",
-                   text.c_str());
+  if (level == Log::Level::Error) {
+    // Lua and OS errors can contain titles, paths and fragments of command arguments.
+    os_log_error(logger(), "ssg error: %{private}s", text.c_str());
+  } else {
+    os_log(logger(), "%{public}s", text.c_str());
+  }
   // Local time, to the millisecond.
   auto now_ms = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
   std::time_t secs = std::chrono::system_clock::to_time_t(now_ms);
