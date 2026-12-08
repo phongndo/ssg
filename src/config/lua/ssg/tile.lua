@@ -404,6 +404,27 @@ M.layouts = layouts
 
 -- Arranging -----------------------------------------------------------------
 
+local function leave(ws, id)
+  local i = index_of(ws.order, id)
+  if not i then return false end
+  table.remove(ws.order, i)
+  local layout = layouts[ws.layout] or layouts.stack
+  layout.remove(ws, id)
+  if ws.zoomed == id then ws.zoomed = nil end
+  return true
+end
+
+-- Moving between displays can keep the same Space and produce no window.state
+-- hook. A window discovered by a layout or by cycle still has just one owner.
+local function add_to_order(ws, id)
+  if index_of(ws.order, id) then return false end
+  for _, other in pairs(S.spaces) do
+    if other ~= ws then leave(other, id) end
+  end
+  ws.order[#ws.order + 1] = id
+  return true
+end
+
 -- The frames a Desktop's layout gives its windows on screen, the area, and
 -- the windows; nothing if ssg does not know the Desktop or its display.
 ---@return table<integer, ssg.Rect>? frames
@@ -413,9 +434,7 @@ local function compute(key)
   local ws, s = S.spaces[key], screen_for(key)
   if not ws or not s then return nil end
   local ids = present(key)
-  for id in pairs(ids) do
-    if not index_of(ws.order, id) then ws.order[#ws.order + 1] = id end
-  end
+  for id in pairs(ids) do add_to_order(ws, id) end
   local area = inset(s.visible, opts.gap / 2)
   local frames = (layouts[ws.layout] or layouts.stack).arrange(ws, ids, area)
   if ws.zoomed and ids[ws.zoomed] then frames[ws.zoomed] = area end
@@ -452,19 +471,10 @@ end
 
 local function join(key, w, near)
   local ws = space(key)
-  if index_of(ws.order, w.id) then return ws end
-  ws.order[#ws.order + 1] = w.id
+  if not add_to_order(ws, w.id) then return ws end
   local s = screen_for(key) or screen_of(w)
   if s then (layouts[ws.layout] or layouts.stack).add(ws, w.id, near, inset(s.visible, opts.gap / 2)) end
   return ws
-end
-
-local function leave(key, ws, id)
-  local i = index_of(ws.order, id)
-  if i then table.remove(ws.order, i) end
-  local layout = layouts[ws.layout] or layouts.stack
-  layout.remove(ws, id)
-  if ws.zoomed == id then ws.zoomed = nil end
 end
 
 -- Hooks ---------------------------------------------------------------------
@@ -484,20 +494,18 @@ end
 
 local function on_closed(w)
   S.floating[w.id], S.unzoomed[w.id] = nil, nil
-  local key, ws = holder(w.id)
-  if key and ws then
-    leave(key, ws, w.id)
-    if ws.layout ~= "stack" then arrange(key) end
+  -- Older saved layouts can have the same window on several displays.
+  for key, ws in pairs(S.spaces) do
+    if leave(ws, w.id) and ws.layout ~= "stack" then arrange(key) end
   end
   save()
 end
 
 -- Minimized or restored, full screen, hidden, or moved to another Desktop.
 local function on_state(w)
-  local old, ws = holder(w.id)
+  local old = holder(w.id)
   local key = key_of(w)
   if managed(w) and old ~= key then
-    if old then leave(old, ws, w.id) end
     join(key, w, nil)
   end
   local keys = { key }
@@ -576,9 +584,7 @@ function M.layout(name)
   ws.layout, ws.zoomed, ws.tree = name, nil, nil
   local s = screen_for(key)
   local ids = present(key)
-  for id in pairs(ids) do
-    if not index_of(ws.order, id) then ws.order[#ws.order + 1] = id end
-  end
+  for id in pairs(ids) do add_to_order(ws, id) end
   if name == "bsp" and s then
     local area = inset(s.visible, opts.gap / 2)
     for _, id in ipairs(ws.order) do
@@ -599,8 +605,9 @@ function M.cycle(dir)
   local ids = present(key)
   -- Windows open before ssg started, or before this Desktop had a layout,
   -- join the order as they appear in ssg.windows().
+  local changed = false
   for _, o in ipairs(ssg.windows()) do
-    if ids[o.id] and not index_of(ws.order, o.id) then ws.order[#ws.order + 1] = o.id end
+    if ids[o.id] and add_to_order(ws, o.id) then changed = true end
   end
   local list = {}
   for _, id in ipairs(ws.order) do
@@ -610,6 +617,7 @@ function M.cycle(dir)
   local i = (w and index_of(list, w.id)) or 0
   local next_id = list[((i - 1 + (dir or 1)) % #list) + 1]
   ssg.run("window.focus", { id = next_id })
+  if changed then save() end
 end
 
 -- The window beside the focused one, in a direction: "left", "right", "up"
@@ -730,7 +738,7 @@ function M.float()
     S.floating[w.id] = true
     local old, ws = holder(w.id)
     if old and ws then
-      leave(old, ws, w.id)
+      leave(ws, w.id)
       if ws.layout ~= "stack" then arrange(old) end
     end
   end

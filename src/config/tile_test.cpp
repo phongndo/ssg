@@ -351,6 +351,32 @@ TEST_CASE("ssg.tile: two displays showing one Desktop each lay out their own win
   CHECK(sim.frame(3).x >= 1010);
 }
 
+TEST_CASE("ssg.tile: a window discovered on a second display leaves its old layout") {
+  Sim sim("stack");
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
+  constexpr WindowId id = 74235;
+  sim.open(id);
+  sim.key("alt-1");  // the old display also holds the window in its BSP tree
+  sim.find(id)->frame.x += 1000;
+  sim.key("alt-tab");  // discovers the window on the second display
+  auto& saved = sim.world.store.at("ssg.tile");
+  REQUIRE(saved.find("74235") != std::string::npos);
+  CHECK(saved.find("74235") == saved.rfind("74235"));  // just the new display's stack order
+  sim.load();
+  sim.close(id);
+  CHECK(saved.find("74235") == std::string::npos);
+}
+
+TEST_CASE("ssg.tile: closing a window also cleans up duplicate memberships saved by older configs") {
+  Sim sim("stack");
+  sim.existing(74235);
+  sim.world.store["ssg.tile"] = R"({spaces={["d5:1"]={layout="bsp",order={74235},tree={id=74235}},
+                                             ["d5:2"]={layout="stack",order={74235},zoomed=74235}}})";
+  sim.load();
+  sim.close(74235);
+  CHECK(sim.world.store.at("ssg.tile").find("74235") == std::string::npos);
+}
+
 TEST_CASE("ssg.tile: growing beside a minimized window grows the split on screen") {
   Sim sim("bsp");
   sim.open(1);
