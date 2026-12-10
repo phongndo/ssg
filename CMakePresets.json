@@ -35,6 +35,15 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "SSG_TSAN": "ON"
       }
+    },
+    {
+      "name": "dist",
+      "binaryDir": "${sourceDir}/build/dist",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64"
+      }
     }
   ],
   "buildPresets": [
@@ -53,6 +62,10 @@
     {
       "name": "tsan",
       "configurePreset": "tsan"
+    },
+    {
+      "name": "dist",
+      "configurePreset": "dist"
     }
   ],
   "testPresets": [
@@ -80,6 +93,13 @@
     {
       "name": "tsan",
       "configurePreset": "tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "dist",
+      "configurePreset": "dist",
       "output": {
         "outputOnFailure": true
       }

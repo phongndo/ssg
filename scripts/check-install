@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Checks the ssg on PATH, after a workflow installed it one way or another:
+#
+#   scripts/check-install VERSION [released]
+#
+# With `released`, it must carry the release signature too, and not merely a
+# valid one: each package manager gets a chance to strip or re-sign it.
+set -euo pipefail
+
+version=$1 released=${2:-}
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+[[ -n ${CI:-} ]] || { echo "check-install: this restarts and removes the ssg service, so it runs only in CI" >&2 && exit 1; }
+
+fail() {
+  echo "::error::$*"
+  exit 1
+}
+
+ssg=$(command -v ssg) || fail "ssg is not on PATH"
+binary=$(realpath "$ssg")
+app=${binary%/Contents/MacOS/ssg}
+echo "$ssg -> $binary"
+
+[[ $(ssg --version) == "ssg $version" ]] || fail "this is $(ssg --version), not ssg $version"
+[[ $app == *.app ]] || fail "$binary is not in an app bundle, so updates would lose its Accessibility grant"
+codesign --verify --strict --verbose=2 "$app"
+if [[ $released == released ]]; then
+  codesign --verify --strict -R="$("$root/scripts/release.sh" requirement)" "$app" || fail "not the release signature"
+fi
+if xattr -r "$app" | grep -q com.apple.quarantine; then fail "$app is quarantined"; fi
+
+ssg check "$root/examples/init.lua"
+
+# The service, from the first start to the last stop, with no config yet.
+trap 'cat ~/Library/Logs/ssg.log' ERR
+ssg service start --no-prompt
+ssg ping
+grep -qF "<string>$ssg</string>" ~/Library/LaunchAgents/dev.ssg.plist || fail "launchd would not start $ssg"
+[[ $(ssg state --json | jq '.bindings | length') -gt 0 ]] || fail "the starter config bound no keys"
+ssg service restart
+ssg ping
+ssg service status
+ssg service stop
+if ssg ping; then fail "ssg still runs after ssg service stop"; fi
+[[ ! -e ~/Library/LaunchAgents/dev.ssg.plist ]] || fail "ssg service stop left its launchd job"
+rm -r ~/.config/ssg
