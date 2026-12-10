@@ -19,7 +19,9 @@ the `Publish` job.
 | Installs | installs what was published, each way the README gives |
 
 Once there is a draft, running the workflow again carries on with it instead of
-building another archive. To start over, delete the draft.
+building another archive. To start over, delete the draft. Once the release is
+published, a new run refuses to touch it: if a job failed after that, use "Re-run
+failed jobs" on the same run.
 
 The `Publish` job commits `nix/release.json` to `main`, so pull afterwards.
 

@@ -64,6 +64,8 @@ programs.ssg = {
 };
 ```
 
+After a switch that changes only the config, run `ssg reload`.
+
 ### Verify a download
 
 Each release file has a [build provenance attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations),

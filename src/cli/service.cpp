@@ -205,7 +205,10 @@ std::expected<void, std::string> ensure_config(const fs::path& path) {
   struct stat st{};
   if (::lstat(path.c_str(), &st) == 0) return {};
   if (auto wrote = replace_file(path, std::string(config::kStarterConfig)); !wrote) return wrote;
-  std::println("wrote a starter config to {}", path.string());
+  std::println(
+      "wrote a starter config to {}\nIt binds Option with letters and punctuation, so edit it if you type "
+      "characters that way",
+      path.string());
   return {};
 }
 
