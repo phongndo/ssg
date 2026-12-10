@@ -22,9 +22,9 @@ struct World {
   std::optional<Pid> front;
   std::vector<RunningApp> apps;  // most recently active first
   std::vector<Window> windows;
-  std::map<Pid, WindowId> focused;
+  FlatMap<Pid, WindowId> focused;
   std::vector<Screen> screens;
-  std::map<WindowId, Rect> homes;
+  FlatMap<WindowId, Rect> homes;
   double pointer_x = 0;  // where the left button last came up
   double pointer_y = 0;
   std::map<std::string, std::string> store = {};  // what store.set kept

@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "core/flat_map.hpp"
 #include "core/keys.hpp"
 
 namespace ssg {
@@ -277,13 +278,13 @@ struct State {
   // Windows on a Desktop that is not showing, as last seen: macOS does not
   // report them, but they have not closed. They come back without
   // window.created and keep their homes.
-  std::map<WindowId, Window> elsewhere;
+  FlatMap<WindowId, Window> elsewhere;
   // Each app's focused window.
-  std::map<Pid, WindowId> focused;
+  FlatMap<Pid, WindowId> focused;
   std::vector<Screen> screens;  // the main display first
   // Apps running when ssg started whose windows ssg has not listed yet: their
   // first listing is what was already open, not windows being created.
-  std::set<Pid> unlisted;
+  FlatSet<Pid> unlisted;
   std::vector<Binding> bindings;
   std::vector<Hook> hooks;
   ConfigStatus config;
@@ -291,16 +292,16 @@ struct State {
   // The latest summon wins, so at most one is in flight.
   std::optional<PendingSummon> summon;
   std::vector<PendingWait> waits;  // at most kMaxWaits
-  std::map<WindowId, PendingFrame> framing;
+  FlatMap<WindowId, PendingFrame> framing;
   std::optional<PendingFocus> focusing;
   // Where each window belongs: the frame ssg last put it at, or where it was
   // when ssg first saw it. A window dragged away can be sent back here.
-  std::map<WindowId, Rect> homes;
+  FlatMap<WindowId, Rect> homes;
   // Whether the left mouse button is down, from the event tap.
   bool pointer_down = false;
   // Windows the mouse moved or resized away from home since the button last
   // went down. window.changed runs for each once.
-  std::set<WindowId> dragged;
+  FlatSet<WindowId> dragged;
   // When the button last came up after the pointer travelled: an app can
   // report a move it made during the drag a little after the release.
   std::optional<Time> released;
