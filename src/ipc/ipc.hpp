@@ -65,6 +65,8 @@ class Client {
   explicit Client(int fd) : fd_(fd) {}
   int fd_ = -1;
   std::string buffer_;
+  std::size_t read_pos_ = 0;
+  std::chrono::milliseconds rcv_timeout_{-1};
 };
 
 }  // namespace ssg::ipc

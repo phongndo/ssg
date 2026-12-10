@@ -2,11 +2,17 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -41,6 +47,12 @@ std::string errno_text() {
   return std::strerror(errno);
 }
 
+void tune_buffers(int fd) {
+  int sz = 65536;
+  (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+}
+
 void set_flags(int fd) {
   fcntl(fd, F_SETFD, FD_CLOEXEC);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
@@ -48,6 +60,7 @@ void set_flags(int fd) {
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
+  tune_buffers(fd);
 }
 
 std::expected<sockaddr_un, std::string> address(const std::string& path) {
@@ -102,40 +115,117 @@ std::string default_socket_path() {
 }
 
 struct Server::Impl {
-  struct Conn {
+  // Server-thread-only read state.
+  struct ConnRead {
     int fd = -1;
     std::string in;
+    std::size_t in_pos = 0;
+
+    std::size_t in_size() const noexcept { return in.size() - in_pos; }
+  };
+
+  // Mutex-protected write state. Removing an entry from write_conns happens
+  // under `mutex` BEFORE the server thread closes its fd, so any thread holding
+  // `mutex` that finds an entry is guaranteed its fd is still open and valid.
+  struct ConnWrite {
+    int fd = -1;
     std::string out;
+    std::size_t out_pos = 0;
+    bool write_armed = false;
+    bool drop_requested = false;
+
+    std::size_t out_size() const noexcept { return out.size() - out_pos; }
   };
 
   std::string path;
   OnRequest on_request;
   int listen_fd = -1;
   int spare_fd = -1;
+#ifdef __APPLE__
+  int kq = -1;
+  static constexpr std::uintptr_t kWakeIdent = 1;
+#else
   int wake[2] = {-1, -1};
+#endif
   std::thread thread;
   std::atomic<bool> stopping{false};
 
-  std::mutex mutex;  // guards outbox
-  std::vector<std::pair<std::uint64_t, std::string>> outbox;
+  std::mutex mutex;  // guards write_conns, pending_ops, wake_pending
+  std::unordered_map<std::uint64_t, ConnWrite> write_conns;
+  std::vector<std::uint64_t> pending_ops;
+  bool wake_pending = false;
 
-  // Owned by the server thread.
-  std::unordered_map<std::uint64_t, Conn> conns;
+  // Owned exclusively by the server thread.
+  std::vector<std::uint64_t> ops_scratch;
+  std::unordered_map<std::uint64_t, ConnRead> read_conns;
   std::uint64_t next_client = 1;
+
+#ifdef __APPLE__
+  // Called ONLY on the server thread with `mutex` held. Returns false if
+  // registering write readiness fails permanently so the caller drops it
+  // instead of leaving queued replies stranded.
+  bool arm_write_locked(std::uint64_t id, ConnWrite& cw) {
+    if (cw.write_armed) return true;
+    struct kevent ev{};
+    EV_SET(&ev, cw.fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0,
+           reinterpret_cast<void*>(static_cast<std::uintptr_t>(id)));
+    while (kevent(kq, &ev, 1, nullptr, 0, nullptr) != 0) {
+      if (errno == EINTR) continue;
+      cw.drop_requested = true;
+      return false;
+    }
+    cw.write_armed = true;
+    return true;
+  }
+
+  void run() {
+    struct kevent events[64];
+    while (!stopping.load(std::memory_order_acquire)) {
+      int n = kevent(kq, nullptr, 0, events, 64, nullptr);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      bool woke = false;
+      for (int i = 0; i < n; ++i) {
+        const struct kevent& ev = events[i];
+        if (ev.filter == EVFILT_USER) {
+          woke = true;
+        } else if (ev.filter == EVFILT_READ && static_cast<int>(ev.ident) == listen_fd) {
+          accept_all();
+        } else if (ev.filter == EVFILT_READ) {
+          auto id = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ev.udata));
+          read_from(id);
+        } else if (ev.filter == EVFILT_WRITE) {
+          auto id = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ev.udata));
+          handle_writable(id);
+        }
+      }
+      if (woke) process_pending_ops();
+    }
+    close_all();
+  }
+#else
+  bool arm_write_locked(std::uint64_t, ConnWrite&) { return true; }
 
   void run() {
     std::vector<pollfd> fds;
     std::vector<std::uint64_t> ids;
-    while (!stopping.load()) {
+    while (!stopping.load(std::memory_order_acquire)) {
       fds.clear();
       ids.clear();
       fds.push_back({wake[0], POLLIN, 0});
       fds.push_back({listen_fd, POLLIN, 0});
-      for (auto& [id, conn] : conns) {
-        short events = POLLIN;
-        if (!conn.out.empty()) events |= POLLOUT;
-        fds.push_back({conn.fd, events, 0});
-        ids.push_back(id);
+      {
+        std::lock_guard lock(mutex);
+        for (auto& [id, cr] : read_conns) {
+          short events = POLLIN;
+          if (auto wit = write_conns.find(id); wit != write_conns.end() && wit->second.out_size() > 0) {
+            events |= POLLOUT;
+          }
+          fds.push_back({cr.fd, events, 0});
+          ids.push_back(id);
+        }
       }
       if (poll(fds.data(), static_cast<nfds_t>(fds.size()), -1) < 0) {
         if (errno == EINTR) continue;
@@ -146,7 +236,7 @@ struct Server::Impl {
         char drain[64];
         while (read(wake[0], drain, sizeof drain) > 0) {
         }
-        take_outbox();
+        process_pending_ops();
       }
       if (fds[1].revents & POLLIN) accept_all();
       for (std::size_t i = 2; i < fds.size(); ++i) {
@@ -155,11 +245,21 @@ struct Server::Impl {
         if (revents & (POLLIN | POLLHUP | POLLERR)) {
           if (!read_from(id)) continue;
         }
-        if (revents & POLLOUT) flush(id);
+        if (revents & POLLOUT) handle_writable(id);
       }
     }
-    for (auto& [id, conn] : conns) close(conn.fd);
-    conns.clear();
+    close_all();
+  }
+#endif
+
+  void close_all() {
+    {
+      std::lock_guard lock(mutex);
+      write_conns.clear();
+      pending_ops.clear();
+    }
+    for (auto& [id, cr] : read_conns) close(cr.fd);
+    read_conns.clear();
   }
 
   void accept_all() {
@@ -171,12 +271,25 @@ struct Server::Impl {
       }
       // The socket is the user's alone (mode 0700); check the peer as well,
       // in case its permissions are ever loosened.
-      if (peer_uid(fd) != geteuid() || conns.size() >= kMaxClients) {
+      if (peer_uid(fd) != geteuid() || read_conns.size() >= kMaxClients) {
         close(fd);
         continue;
       }
       set_flags(fd);
-      conns.emplace(next_client++, Conn{fd, {}, {}});
+      std::uint64_t id = next_client++;
+#ifdef __APPLE__
+      struct kevent ev{};
+      EV_SET(&ev, fd, EVFILT_READ, EV_ADD, 0, 0, reinterpret_cast<void*>(static_cast<std::uintptr_t>(id)));
+      if (kevent(kq, &ev, 1, nullptr, 0, nullptr) != 0) {
+        close(fd);
+        continue;
+      }
+#endif
+      {
+        std::lock_guard lock(mutex);
+        write_conns.emplace(id, ConnWrite{fd, {}, 0, false, false});
+      }
+      read_conns.emplace(id, ConnRead{fd, {}, 0});
     }
   }
 
@@ -191,22 +304,214 @@ struct Server::Impl {
     spare_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
   }
 
+  // Called ONLY on the server thread without holding `mutex`.
   void drop(std::uint64_t id) {
-    auto it = conns.find(id);
-    if (it == conns.end()) return;
-    close(it->second.fd);
-    conns.erase(it);
+    int fd = -1;
+    {
+      std::lock_guard lock(mutex);
+      if (auto wit = write_conns.find(id); wit != write_conns.end()) {
+        fd = wit->second.fd;
+        write_conns.erase(wit);
+      }
+    }
+    if (auto rit = read_conns.find(id); rit != read_conns.end()) {
+      if (fd < 0) fd = rit->second.fd;
+      read_conns.erase(rit);
+    }
+    if (fd >= 0) close(fd);
+  }
+
+  // Called with `mutex` held. Records `id` for server-thread follow-up when
+  // invoked from a non-server thread; returns true iff wake_up() should be called.
+  bool queue_op_locked(std::uint64_t id, bool from_server_thread) {
+    if (from_server_thread) return false;
+    pending_ops.push_back(id);
+    if (!wake_pending) {
+      wake_pending = true;
+      return true;
+    }
+    return false;
+  }
+
+  // Called with `mutex` held. Flushes queued bytes in cw.out non-blockingly.
+  // Returns false if the connection hit a hard error or backlog overflow.
+  bool flush_locked(ConnWrite& cw) {
+    while (cw.out_pos < cw.out.size()) {
+      ssize_t n = ::send(cw.fd, cw.out.data() + cw.out_pos, cw.out.size() - cw.out_pos, kSendFlags);
+      if (n > 0) {
+        cw.out_pos += static_cast<std::size_t>(n);
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+      cw.drop_requested = true;
+      return false;
+    }
+    if (cw.out_pos == cw.out.size()) {
+      cw.out.clear();
+      cw.out_pos = 0;
+      return true;
+    }
+    if (cw.out_pos >= 8192) {
+      cw.out.erase(0, cw.out_pos);
+      cw.out_pos = 0;
+    }
+    if (cw.out_size() > kMaxBacklog) {
+      cw.drop_requested = true;
+      return false;
+    }
+    return true;
+  }
+
+  // Called with `mutex` held. `data` already includes its trailing '\n'.
+  // Writes directly without waking the server thread whenever the socket buffer
+  // accepts the full message; falls back to queuing + waking the server thread
+  // only on partial write, EAGAIN, or hard error.
+  bool write_raw_locked(std::uint64_t id, ConnWrite& cw, std::string_view data, bool from_server_thread) {
+    if (cw.drop_requested) return false;
+    if (cw.out_size() == 0) {
+      std::size_t off = 0;
+      while (off < data.size()) {
+        ssize_t n = ::send(cw.fd, data.data() + off, data.size() - off, kSendFlags);
+        if (n > 0) {
+          off += static_cast<std::size_t>(n);
+          continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+        cw.drop_requested = true;
+        return queue_op_locked(id, from_server_thread);
+      }
+      if (off == data.size()) return false;
+      cw.out.append(data.data() + off, data.size() - off);
+      if (cw.out_size() > kMaxBacklog) {
+        cw.drop_requested = true;
+        return queue_op_locked(id, from_server_thread);
+      }
+      if (!cw.write_armed) return queue_op_locked(id, from_server_thread);
+      return false;
+    }
+    cw.out.append(data.data(), data.size());
+    if (cw.out_size() > kMaxBacklog) {
+      cw.drop_requested = true;
+      return queue_op_locked(id, from_server_thread);
+    }
+    return false;
+  }
+
+  // Sends an error reply from the server thread itself (during read_from).
+  bool send_from_server(std::uint64_t id, std::string line) {
+    line.push_back('\n');
+    bool should_drop = false;
+    {
+      std::lock_guard lock(mutex);
+      auto wit = write_conns.find(id);
+      if (wit == write_conns.end()) return false;
+      write_raw_locked(id, wit->second, line, /*from_server_thread=*/true);
+      if (wit->second.drop_requested) {
+        should_drop = true;
+      } else if (wit->second.out_size() > 0 && !wit->second.write_armed) {
+        if (!arm_write_locked(id, wit->second)) should_drop = true;
+      }
+    }
+    if (should_drop) {
+      drop(id);
+      return false;
+    }
+    return true;
+  }
+
+  void handle_writable(std::uint64_t id) {
+    bool should_drop = false;
+    {
+      std::lock_guard lock(mutex);
+      auto wit = write_conns.find(id);
+      if (wit == write_conns.end()) return;
+      wit->second.write_armed = false;
+      if (wit->second.drop_requested || !flush_locked(wit->second)) {
+        should_drop = true;
+      } else if (wit->second.out_size() > 0) {
+        if (!arm_write_locked(id, wit->second)) should_drop = true;
+      }
+    }
+    if (should_drop) drop(id);
+  }
+
+  void process_pending_ops() {
+    ops_scratch.clear();
+    {
+      std::lock_guard lock(mutex);
+      ops_scratch.swap(pending_ops);
+      wake_pending = false;
+    }
+    for (std::uint64_t id : ops_scratch) {
+      bool should_drop = false;
+      {
+        std::lock_guard lock(mutex);
+        auto wit = write_conns.find(id);
+        if (wit == write_conns.end()) continue;
+        if (wit->second.drop_requested) {
+          should_drop = true;
+        } else if (wit->second.out_size() > 0) {
+          if (!flush_locked(wit->second)) {
+            should_drop = true;
+          } else if (wit->second.out_size() > 0 && !wit->second.write_armed) {
+            if (!arm_write_locked(id, wit->second)) should_drop = true;
+          }
+        }
+      }
+      if (should_drop) drop(id);
+    }
+  }
+
+  // Handles one complete line (without trailing '\n'). Returns false if dropped.
+  bool dispatch_line(std::uint64_t id, std::string_view line) {
+    if (line.empty() || line == "\r") return true;
+    auto request = proto::parse_request(line);
+    if (request) {
+      on_request(id, std::move(*request));
+      return true;
+    }
+    return send_from_server(id, proto::error_line(request.error().id, request.error().code, request.error().message));
   }
 
   // Reads what the client sent and handles each complete line. Returns false
   // if the client was dropped.
   bool read_from(std::uint64_t id) {
-    auto found = conns.find(id);
-    if (found == conns.end()) return false;  // dropped earlier in this pass
-    Conn& conn = found->second;
+    auto found = read_conns.find(id);
+    if (found == read_conns.end()) return false;  // dropped earlier in this pass
+    ConnRead& conn = found->second;
     char buf[16384];
+
+    // Fast path: empty carry-over buffer and a single non-full read (the 99% case)
+    // parses lines directly out of stack `buf` with zero heap copy into conn.in.
+    if (conn.in.empty()) {
+      ssize_t n = read(conn.fd, buf, sizeof buf);
+      if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        drop(id);
+        return false;
+      }
+      if (n <= 0) return true;
+      auto len = static_cast<std::size_t>(n);
+      if (len < sizeof buf) {
+        std::size_t start = 0;
+        while (start < len) {
+          const void* found_nl = std::memchr(buf + start, '\n', len - start);
+          if (!found_nl) break;
+          auto nl = static_cast<std::size_t>(static_cast<const char*>(found_nl) - buf);
+          if (!dispatch_line(id, std::string_view(buf + start, nl - start))) return false;
+          start = nl + 1;
+        }
+        if (start < len) {
+          auto it = read_conns.find(id);
+          if (it == read_conns.end()) return false;
+          it->second.in.assign(buf + start, len - start);
+        }
+        return true;
+      }
+      conn.in.append(buf, len);
+    }
+
     // Read at most a line's worth per pass, so a client that keeps writing
-    // cannot grow its buffer without bound or hold up the others; poll
+    // cannot grow its buffer without bound or hold up the others; poll/kqueue
     // reports the rest next pass.
     std::size_t budget = kMaxLine + sizeof buf;
     while (budget > 0) {
@@ -214,6 +519,7 @@ struct Server::Impl {
       if (n > 0) {
         conn.in.append(buf, static_cast<std::size_t>(n));
         budget -= std::min(budget, static_cast<std::size_t>(n));
+        if (static_cast<std::size_t>(n) < sizeof buf) break;
         continue;
       }
       if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
@@ -223,65 +529,38 @@ struct Server::Impl {
       break;
     }
 
-    std::size_t start = 0;
+    std::size_t start = conn.in_pos;
     for (std::size_t nl; (nl = conn.in.find('\n', start)) != std::string::npos; start = nl + 1) {
       std::string_view line(conn.in.data() + start, nl - start);
-      if (line.empty() || line == "\r") continue;
-      auto request = proto::parse_request(line);
-      if (request) {
-        on_request(id, std::move(*request));
-      } else {
-        queue(conn, proto::error_line(request.error().id, request.error().code, request.error().message));
-      }
+      if (!dispatch_line(id, line)) return false;
+      // Re-validate iterator in case dispatch_line dropped the connection.
+      auto it = read_conns.find(id);
+      if (it == read_conns.end()) return false;
     }
-    conn.in.erase(0, start);
-    if (conn.in.size() > kMaxLine) {
+    conn.in_pos = start;
+    if (conn.in_pos == conn.in.size()) {
+      conn.in.clear();
+      conn.in_pos = 0;
+    } else if (conn.in_pos >= 8192) {
+      conn.in.erase(0, conn.in_pos);
+      conn.in_pos = 0;
+    }
+    if (conn.in_size() > kMaxLine) {
       drop(id);
       return false;
     }
-    flush(id);
-    return conns.contains(id);
-  }
-
-  void queue(Conn& conn, std::string_view line) {
-    conn.out += line;
-    conn.out += '\n';
-  }
-
-  void take_outbox() {
-    std::vector<std::pair<std::uint64_t, std::string>> batch;
-    {
-      std::lock_guard lock(mutex);
-      batch.swap(outbox);
-    }
-    for (auto& [id, line] : batch) {
-      auto it = conns.find(id);
-      if (it == conns.end()) continue;
-      queue(it->second, line);
-      flush(id);
-    }
-  }
-
-  void flush(std::uint64_t id) {
-    auto it = conns.find(id);
-    if (it == conns.end()) return;
-    Conn& conn = it->second;
-    while (!conn.out.empty()) {
-      ssize_t n = ::send(conn.fd, conn.out.data(), conn.out.size(), kSendFlags);
-      if (n > 0) {
-        conn.out.erase(0, static_cast<std::size_t>(n));
-        continue;
-      }
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
-      drop(id);
-      return;
-    }
-    if (conn.out.size() > kMaxBacklog) drop(id);
+    return true;
   }
 
   void wake_up() {
+#ifdef __APPLE__
+    struct kevent ev{};
+    EV_SET(&ev, kWakeIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+    (void)kevent(kq, &ev, 1, nullptr, 0, nullptr);
+#else
     char byte = 1;
     (void)!write(wake[1], &byte, 1);
+#endif
   }
 };
 
@@ -323,8 +602,29 @@ std::expected<std::unique_ptr<Server>, std::string> Server::start(const std::str
   if (bound != 0 || listen(impl->listen_fd, 64) != 0) {
     std::string err = std::format("cannot listen on {}: {}", path, errno_text());
     close(impl->listen_fd);
+    if (bound == 0) unlink(path.c_str());
     return std::unexpected(err);
   }
+#ifdef __APPLE__
+  impl->kq = kqueue();
+  if (impl->kq < 0) {
+    std::string err = "kqueue: " + errno_text();
+    close(impl->listen_fd);
+    unlink(path.c_str());
+    return std::unexpected(err);
+  }
+  fcntl(impl->kq, F_SETFD, FD_CLOEXEC);
+  struct kevent reg[2]{};
+  EV_SET(&reg[0], Impl::kWakeIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+  EV_SET(&reg[1], impl->listen_fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
+  if (kevent(impl->kq, reg, 2, nullptr, 0, nullptr) != 0) {
+    std::string err = "kevent: " + errno_text();
+    close(impl->kq);
+    close(impl->listen_fd);
+    unlink(path.c_str());
+    return std::unexpected(err);
+  }
+#else
   if (pipe(impl->wake) != 0) {
     close(impl->listen_fd);
     unlink(path.c_str());
@@ -334,6 +634,7 @@ std::expected<std::unique_ptr<Server>, std::string> Server::start(const std::str
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   }
+#endif
 
   impl->spare_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 
@@ -345,22 +646,30 @@ std::expected<std::unique_ptr<Server>, std::string> Server::start(const std::str
 Server::Server(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Server::~Server() {
-  impl_->stopping.store(true);
+  impl_->stopping.store(true, std::memory_order_release);
   impl_->wake_up();
   impl_->thread.join();
   close(impl_->listen_fd);
   if (impl_->spare_fd >= 0) close(impl_->spare_fd);
+#ifdef __APPLE__
+  close(impl_->kq);
+#else
   close(impl_->wake[0]);
   close(impl_->wake[1]);
+#endif
   unlink(impl_->path.c_str());
 }
 
 void Server::send(std::uint64_t client, std::string line) {
+  line.push_back('\n');
+  bool need_wake = false;
   {
     std::lock_guard lock(impl_->mutex);
-    impl_->outbox.emplace_back(client, std::move(line));
+    auto it = impl_->write_conns.find(client);
+    if (it == impl_->write_conns.end()) return;
+    need_wake = impl_->write_raw_locked(client, it->second, line, /*from_server_thread=*/false);
   }
-  impl_->wake_up();
+  if (need_wake) impl_->wake_up();
 }
 
 std::expected<Client, std::string> Client::connect(const std::string& path) {
@@ -378,16 +687,23 @@ std::expected<Client, std::string> Client::connect(const std::string& path) {
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
+  tune_buffers(fd);
   return Client(fd);
 }
 
-Client::Client(Client&& other) noexcept : fd_(std::exchange(other.fd_, -1)), buffer_(std::move(other.buffer_)) {}
+Client::Client(Client&& other) noexcept
+    : fd_(std::exchange(other.fd_, -1)),
+      buffer_(std::move(other.buffer_)),
+      read_pos_(std::exchange(other.read_pos_, 0)),
+      rcv_timeout_(std::exchange(other.rcv_timeout_, std::chrono::milliseconds(-1))) {}
 
 Client& Client::operator=(Client&& other) noexcept {
   if (this != &other) {
     if (fd_ >= 0) close(fd_);
     fd_ = std::exchange(other.fd_, -1);
     buffer_ = std::move(other.buffer_);
+    read_pos_ = std::exchange(other.read_pos_, 0);
+    rcv_timeout_ = std::exchange(other.rcv_timeout_, std::chrono::milliseconds(-1));
   }
   return *this;
 }
@@ -402,11 +718,37 @@ std::expected<std::string, std::string> Client::call(std::string_view line, std:
 }
 
 std::expected<void, std::string> Client::send(std::string_view line) {
-  std::string message(line);
-  message += '\n';
+  const std::size_t total = line.size() + 1;
+  if (total <= 4096) {
+    char buf[4096];
+    std::memcpy(buf, line.data(), line.size());
+    buf[line.size()] = '\n';
+    std::size_t sent = 0;
+    while (sent < total) {
+      ssize_t n = ::send(fd_, buf + sent, total - sent, kSendFlags);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        return std::unexpected("cannot send: " + errno_text());
+      }
+      sent += static_cast<std::size_t>(n);
+    }
+    return {};
+  }
+  char nl = '\n';
   std::size_t sent = 0;
-  while (sent < message.size()) {
-    ssize_t n = ::send(fd_, message.data() + sent, message.size() - sent, kSendFlags);
+  while (sent < total) {
+    iovec iov[2];
+    int iovcnt = 0;
+    if (sent < line.size()) {
+      iov[iovcnt++] = {const_cast<char*>(line.data() + sent), line.size() - sent};
+      iov[iovcnt++] = {&nl, 1};
+    } else {
+      iov[iovcnt++] = {&nl, 1};
+    }
+    msghdr msg{};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = iovcnt;
+    ssize_t n = ::sendmsg(fd_, &msg, kSendFlags);
     if (n < 0) {
       if (errno == EINTR) continue;
       return std::unexpected("cannot send: " + errno_text());
@@ -417,24 +759,93 @@ std::expected<void, std::string> Client::send(std::string_view line) {
 }
 
 std::expected<std::string, std::string> Client::receive(std::chrono::milliseconds timeout) {
-  auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (true) {
-    if (auto nl = buffer_.find('\n'); nl != std::string::npos) {
-      std::string reply = buffer_.substr(0, nl);
-      buffer_.erase(0, nl + 1);
+  auto take_line = [&]() -> std::optional<std::string> {
+    if (auto nl = buffer_.find('\n', read_pos_); nl != std::string::npos) {
+      std::string reply(buffer_.data() + read_pos_, nl - read_pos_);
+      read_pos_ = nl + 1;
+      if (read_pos_ == buffer_.size()) {
+        buffer_.clear();
+        read_pos_ = 0;
+      } else if (read_pos_ >= 8192) {
+        buffer_.erase(0, read_pos_);
+        read_pos_ = 0;
+      }
       return reply;
     }
+    return std::nullopt;
+  };
+
+  if (auto line = take_line()) return std::move(*line);
+
+  char buf[32768];
+  if (timeout.count() <= 0) {
+    ssize_t n = ::recv(fd_, buf, sizeof buf, MSG_DONTWAIT);
+    if (n > 0) {
+      buffer_.append(buf, static_cast<std::size_t>(n));
+      if (auto line = take_line()) return std::move(*line);
+      return std::unexpected(std::string("no reply from ssg in time"));
+    }
+    if (n == 0) return std::unexpected(std::string("ssg closed the connection"));
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return std::unexpected(std::string("no reply from ssg in time"));
+    return std::unexpected("cannot read: " + errno_text());
+  }
+
+  // One shared deadline covers both the fast blocking read and any follow-up
+  // poll iterations if the first read returns a partial line or EINTR.
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+
+  // Fast path: cache SO_RCVTIMEO on the socket so a normal synchronous reply
+  // completes in ONE blocking read() syscall (no poll).
+  bool have_sock_timeout = (rcv_timeout_ == timeout);
+  if (!have_sock_timeout) {
+    auto clamped = std::min(timeout, std::chrono::milliseconds(86'400'000));
+    timeval tv{};
+    tv.tv_sec = static_cast<decltype(tv.tv_sec)>(clamped.count() / 1000);
+    tv.tv_usec = static_cast<decltype(tv.tv_usec)>((clamped.count() % 1000) * 1000);
+    if (setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0) {
+      rcv_timeout_ = timeout;
+      have_sock_timeout = true;
+    }
+  }
+
+  if (have_sock_timeout) {
+    ssize_t n = read(fd_, buf, sizeof buf);
+    if (n > 0) {
+      auto len = static_cast<std::size_t>(n);
+      if (buffer_.empty()) {
+        if (const void* found_nl = std::memchr(buf, '\n', len)) {
+          auto nl = static_cast<std::size_t>(static_cast<const char*>(found_nl) - buf);
+          std::string reply(buf, nl);
+          if (nl + 1 < len) buffer_.assign(buf + nl + 1, len - nl - 1);
+          return reply;
+        }
+      }
+      buffer_.append(buf, len);
+      if (auto line = take_line()) return std::move(*line);
+    } else if (n == 0) {
+      return std::unexpected(std::string("ssg closed the connection"));
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return std::unexpected(std::string("no reply from ssg in time"));
+      }
+    } else if (errno != EINTR) {
+      return std::unexpected("cannot read: " + errno_text());
+    }
+  }
+
+  // Slow path: partial multi-chunk reply, EINTR, or setsockopt unsupported.
+  while (true) {
+    if (auto line = take_line()) return std::move(*line);
     auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
     if (left.count() <= 0) return std::unexpected(std::string("no reply from ssg in time"));
     pollfd pfd{fd_, POLLIN, 0};
     int ready = poll(&pfd, 1, static_cast<int>(left.count()));
     if (ready < 0 && errno == EINTR) continue;
     if (ready <= 0) continue;
-    char buf[16384];
     ssize_t n = read(fd_, buf, sizeof buf);
     if (n == 0) return std::unexpected(std::string("ssg closed the connection"));
     if (n < 0) {
-      if (errno == EINTR || errno == EAGAIN) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       return std::unexpected("cannot read: " + errno_text());
     }
     buffer_.append(buf, static_cast<std::size_t>(n));

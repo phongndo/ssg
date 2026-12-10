@@ -1,8 +1,12 @@
 #include "ipc/ipc.hpp"
 
 #include <doctest/doctest.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -105,4 +109,39 @@ TEST_CASE("connections past the limit are turned away and the server keeps answe
     if (!served) std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   CHECK(served);
+}
+
+TEST_CASE("client receive enforces a single total deadline across partial reads") {
+  std::string path = temp_socket() + ".partial";
+  std::filesystem::remove(path);
+  int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  REQUIRE(listen_fd >= 0);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+  REQUIRE(bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0);
+  REQUIRE(listen(listen_fd, 4) == 0);
+
+  std::thread peer([&] {
+    int fd = accept(listen_fd, nullptr, nullptr);
+    if (fd < 0) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    const char* partial = "{\"jsonrpc\":\"2.0\"";  // no trailing newline
+    (void)!send(fd, partial, std::strlen(partial), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    close(fd);
+  });
+
+  auto client = ipc::Client::connect(path);
+  REQUIRE_MESSAGE(client, client.error());
+  auto start = std::chrono::steady_clock::now();
+  auto reply = client->receive(std::chrono::milliseconds(150));
+  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+  CHECK_FALSE(reply);
+  // One total 150 ms deadline (not ~230+ ms from resetting after the 80 ms partial read).
+  CHECK(elapsed.count() < 210);
+
+  peer.join();
+  close(listen_fd);
+  std::filesystem::remove(path);
 }
