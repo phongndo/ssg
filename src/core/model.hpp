@@ -23,7 +23,8 @@
 
 namespace ssg {
 
-inline constexpr std::string_view kVersion = "0.1.0";
+// From project() in CMakeLists.txt, the one place the version is written.
+inline constexpr std::string_view kVersion = SSG_VERSION;
 
 // Monotonic time since an arbitrary origin, supplied by the platform.
 using Time = std::chrono::nanoseconds;

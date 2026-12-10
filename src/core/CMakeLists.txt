@@ -2,6 +2,7 @@
 # any platform, and depends on nothing but the standard library.
 add_library(ssg_core keys.cpp reduce.cpp text.cpp)
 target_include_directories(ssg_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(ssg_core PUBLIC SSG_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ssg_core PRIVATE ssg_options)
 
 if(SSG_TESTS)

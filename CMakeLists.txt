@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.29)
+# The oldest macOS ssg runs on. scripts/release.sh reads it, and the version
+# below, from here.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "The oldest macOS to run on")
 project(ssg VERSION 0.1.0 LANGUAGES CXX)
 # Lua's sources are .c files compiled as C++; CMake still wants C enabled to
 # know them.
@@ -72,7 +75,6 @@ if(SSG_TESTS)
   target_link_libraries(ssg_tests PRIVATE ssg_options doctest::doctest)
   add_test(NAME ssg COMMAND ssg_tests)
 endif()
-
 
 add_subdirectory(third_party)
 add_subdirectory(src)
