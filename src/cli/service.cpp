@@ -149,9 +149,18 @@ bool loaded() {
   return launchctl({"print", job()}).ok;
 }
 
-bool answers() {
+// Asks the daemon for `method`'s result. A daemon that hangs counts as one that
+// does not answer: restarting it is what these commands are for.
+std::optional<std::string> ask(std::string_view method) {
   auto client = ipc::Client::connect(ipc::default_socket_path());
-  return client && client->call(proto::request_line(1, "ping", "{}"));
+  if (!client) return std::nullopt;
+  auto line = client->call(proto::request_line(1, method, "{}"), 2s);
+  auto reply = line ? proto::parse_reply(*line) : std::unexpected(line.error());
+  if (!reply || !reply->ok) return std::nullopt;
+  return reply->result;
+}
+bool answers() {
+  return ask("ping").has_value();
 }
 
 // Polls `done` until it holds or `limit` passes: launchctl returns before a
@@ -209,34 +218,23 @@ std::expected<void, std::string> config_loads(const std::string& path) {
   return {};
 }
 
-// What the daemon's doctor says, if it answers.
-std::optional<glz::generic> doctor(ipc::Client& client, std::string& raw) {
-  auto line = client.call(proto::request_line(1, "doctor", "{}"));
-  auto reply = line ? proto::parse_reply(*line) : std::unexpected(line.error());
-  if (!reply || !reply->ok) return std::nullopt;
-  raw = reply->result;
-  glz::generic v;
-  if (glz::read_json(v, raw)) return std::nullopt;
-  return v;
-}
-
 // Waits for the daemon to settle, prints its doctor, and asks for what it
 // lacks. launchd holds back a job that ran for less than the plist's
 // ThrottleInterval, so a quick restart takes that long.
 int report(const Paths& p, bool prompt) {
-  std::optional<glz::generic> v;
-  std::string raw;
+  std::optional<std::string> raw;
+  glz::generic v;
   wait_for(
       [&] {
-        auto client = ipc::Client::connect(ipc::default_socket_path());
-        if (client) v = doctor(*client, raw);
+        raw = ask("doctor");
+        if (raw && glz::read_json(v, *raw)) raw.reset();
         // The daemon answers before its config has loaded.
-        return v && ((*v)["config"]["loaded"].get<bool>() || !text((*v)["config"], "error").empty());
+        return raw && (v["config"]["loaded"].get<bool>() || !text(v["config"], "error").empty());
       },
       10s);
-  if (!v) return fail(std::format("ssg does not answer; `ssg service log` shows {}", p.log.string()));
-  print_result("doctor", raw);
-  if (prompt && !(*v)["caps"]["accessibility"].get<bool>()) {
+  if (!raw) return fail(std::format("ssg does not answer; `ssg service log` shows {}", p.log.string()));
+  print_result("doctor", *raw);
+  if (prompt && !v["caps"]["accessibility"].get<bool>()) {
     std::println("\nTurn on ssg in the System Settings window that opens. The keys work as soon as you do.");
     run({"/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"});
   }
@@ -291,10 +289,9 @@ int stop(const Paths& p) {
 int restart(const Paths& p) {
   if (!loaded()) return fail("ssg is not running; `ssg service start` starts it");
   // The config the daemon runs, which --config may have chosen.
-  std::string raw;
-  auto client = ipc::Client::connect(ipc::default_socket_path());
-  if (auto v = client ? doctor(*client, raw) : std::nullopt) {
-    if (auto loads = config_loads(text((*v)["config"], "path")); !loads) {
+  auto raw = ask("doctor");
+  if (glz::generic v; raw && !glz::read_json(v, *raw)) {
+    if (auto loads = config_loads(text(v["config"], "path")); !loads) {
       return fail(std::format("{}\nFix it, then run this again; the running ssg is unchanged", loads.error()));
     }
   }
