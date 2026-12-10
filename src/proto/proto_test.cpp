@@ -102,6 +102,9 @@ TEST_CASE("the state snapshot lists windows, focused windows and screens") {
             R"("minimized":false,"fullscreen":false,"space":0}])") != std::string::npos);
   CHECK(reply->result.find(R"("focused":{"5":9})") != std::string::npos);
   CHECK(reply->result.find(R"("visible":{"x":0,"y":33,"w":1728,"h":1084})") != std::string::npos);
+  // Disengaged optional fields ("front", "summon") are omitted, not written as null.
+  CHECK(reply->result.find(R"("front")") == std::string::npos);
+  CHECK(reply->result.find(R"("summon")") == std::string::npos);
 }
 
 namespace {
@@ -159,4 +162,5 @@ TEST_CASE("parsers stay inside the bytes they are given") {
     (void)pretty(view);
     (void)parse_params("summon", view);
   }
+  CHECK_FALSE(parse_reply(R"({"jsonrpc":"2.0","id":1,"error":{"code":-01,"message":"bad"}})"));
 }
