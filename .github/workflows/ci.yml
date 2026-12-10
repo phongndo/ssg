@@ -46,7 +46,7 @@ jobs:
       - uses: ./.github/actions/devshell
         with:
           shell: ci
-      - run: nix develop ~/.cache/devshell/profile -c just lint
+      - run: nix develop /nix/var/nix/profiles/devshell -c just lint
 
   # Linux checks all that it compiles, and macOS only the sources that use
   # macOS, since its runners are slower and fewer run at once.
@@ -72,7 +72,7 @@ jobs:
           path: .cache/tidy
           key: tidy-${{ matrix.scope }}-${{ github.sha }}
           restore-keys: tidy-${{ matrix.scope }}-
-      - run: nix develop ~/.cache/devshell/profile -c just tidy ${{ matrix.scope }}
+      - run: nix develop /nix/var/nix/profiles/devshell -c just tidy ${{ matrix.scope }}
 
   test:
     name: ${{ matrix.system }} (${{ matrix.preset }})
@@ -100,7 +100,7 @@ jobs:
           path: .cache/ccache
           key: ccache-${{ matrix.system }}-${{ matrix.preset }}-${{ github.sha }}
           restore-keys: ccache-${{ matrix.system }}-${{ matrix.preset }}-
-      - run: nix develop ~/.cache/devshell/profile -c just test ${{ matrix.preset }}
+      - run: nix develop /nix/var/nix/profiles/devshell -c just test ${{ matrix.preset }}
 
   fuzz:
     name: fuzz (reducer and protocol, 60 s)
@@ -120,7 +120,7 @@ jobs:
             .cache/corpus
           key: fuzz-${{ github.sha }}
           restore-keys: fuzz-
-      - run: nix develop ~/.cache/devshell/profile -c just fuzz 60
+      - run: nix develop /nix/var/nix/profiles/devshell -c just fuzz 60
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

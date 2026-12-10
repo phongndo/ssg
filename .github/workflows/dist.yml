@@ -52,7 +52,7 @@ jobs:
         with:
           shell: build
           cache: "false"
-      - run: nix develop ~/.cache/devshell/profile -c just test dist
+      - run: nix develop /nix/var/nix/profiles/devshell -c just test dist
       - name: Package
         env:
           RELEASE: ${{ inputs.release }}
