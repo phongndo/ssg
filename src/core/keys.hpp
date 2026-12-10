@@ -32,4 +32,7 @@ std::expected<Chord, std::string> parse_chord(std::string_view text);
 // The canonical spelling of a chord, which parse_chord reads back.
 std::string format_chord(Chord chord);
 
+// Same as format_chord, writing into a caller buffer of at least 32 bytes.
+std::string_view format_chord_into(Chord chord, char (&buf)[32]) noexcept;
+
 }  // namespace ssg

@@ -1,8 +1,10 @@
 #include "core/keys.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
+#include <cstring>
 #include <format>
 #include <optional>
 #include <ranges>
@@ -148,6 +150,14 @@ std::optional<std::uint16_t> parse_key(std::string_view key) {
   return std::nullopt;
 }
 
+constexpr auto kCanonicalKeyNames = [] {
+  std::array<std::string_view, 128> names{};
+  for (const auto& k : kKeys) {
+    if (k.code < names.size() && names[k.code].empty()) names[k.code] = k.name;
+  }
+  return names;
+}();
+
 }  // namespace
 
 std::expected<Chord, std::string> parse_chord(std::string_view text) {
@@ -186,20 +196,36 @@ std::expected<Chord, std::string> parse_chord(std::string_view text) {
   return chord;
 }
 
-std::string format_chord(Chord chord) {
-  std::string out;
+std::string_view format_chord_into(Chord chord, char (&buf)[32]) noexcept {
+  char* p = buf;
+  auto put = [&](std::string_view sv) {
+    std::memcpy(p, sv.data(), sv.size());
+    p += sv.size();
+  };
   // The order of macOS menus: ⌃⌥⇧⌘.
-  if (chord.mods & kCtrl) out += "ctrl-";
-  if (chord.mods & kAlt) out += "alt-";
-  if (chord.mods & kShift) out += "shift-";
-  if (chord.mods & kCmd) out += "cmd-";
-  auto it = std::ranges::find(kKeys, chord.keycode, &KeyName::code);
-  if (it != std::end(kKeys)) {
-    out += it->name;
+  if (chord.mods & kCtrl) put("ctrl-");
+  if (chord.mods & kAlt) put("alt-");
+  if (chord.mods & kShift) put("shift-");
+  if (chord.mods & kCmd) put("cmd-");
+  if (chord.keycode < kCanonicalKeyNames.size() && !kCanonicalKeyNames[chord.keycode].empty()) {
+    put(kCanonicalKeyNames[chord.keycode]);
   } else {
-    out += std::format("0x{:02x}", chord.keycode);
+    static constexpr char kHex[] = "0123456789abcdef";
+    *p++ = '0';
+    *p++ = 'x';
+    if (chord.keycode > 0xFF) {
+      if (chord.keycode > 0xFFF) *p++ = kHex[(chord.keycode >> 12) & 0xF];
+      *p++ = kHex[(chord.keycode >> 8) & 0xF];
+    }
+    *p++ = kHex[(chord.keycode >> 4) & 0xF];
+    *p++ = kHex[chord.keycode & 0xF];
   }
-  return out;
+  return {buf, static_cast<std::size_t>(p - buf)};
+}
+
+std::string format_chord(Chord chord) {
+  char buf[32];
+  return std::string(format_chord_into(chord, buf));
 }
 
 }  // namespace ssg
