@@ -129,4 +129,14 @@ TEST_CASE("a recording escapes control characters and replays only named events"
   CHECK_FALSE(record::parse(R"({"type":"NoSuchEvent","at":1})"));
   CHECK_FALSE(record::parse("[1,2]"));
   CHECK_FALSE(record::parse(R"({"type":"Ping")"));
+  // Unknown fields are tolerated when valid JSON, rejected when malformed.
+  CHECK(record::parse(R"({"type":"AppActivated","pid":10,"at":1,"future":[1,2]})").has_value());
+  CHECK_FALSE(record::parse(R"({"type":"AppActivated","pid":10,"at":1,"bogus":[not JSON]})"));
+  // Negative leading zeros are not valid JSON.
+  CHECK_FALSE(record::parse(R"({"type":"AppActivated","pid":-01,"at":1})"));
+  // Long integers in frame coordinates fall back safely without signed overflow.
+  auto big = record::parse(
+      R"({"type":"WindowUpdated","window":{"id":1,"pid":2,"title":"","frame":{"x":1234567890123456789012345,"y":0,"w":10,"h":10},"standard":true,"minimized":false,"fullscreen":false,"space":0},"at":1})");
+  REQUIRE_MESSAGE(big, big.error());
+  CHECK(std::get<WindowUpdated>(*big).window.frame.x > 1e24);
 }
