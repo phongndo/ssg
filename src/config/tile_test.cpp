@@ -481,3 +481,75 @@ TEST_CASE("ssg.tile: property: random opens, closes, minimizes, swaps and switch
     }
   }
 }
+
+TEST_CASE("ssg.tile: custom layouts preserve custom trees, sparse tables, cached rects and overrides") {
+  Sim sim("bsp", R"(
+local shared_rect = { x = 0, y = 30, w = 500, h = 400 }
+tile.layouts.custom = {
+  add = function(ws, id)
+    ws.tree = { kind = "custom", tag = id }
+    ws.sparse = { [1] = "a", [3] = "c", [4] = "d", note = "keep" }
+    ws.extra = 42
+  end,
+  remove = function() end,
+  arrange = function(_, ids)
+    local out = {}
+    for id in pairs(ids) do out[id] = shared_rect end
+    return out
+  end,
+  swap = function() end,
+  grow = function() end,
+  resize = function() end,
+}
+ssg.bind("alt-9", function() tile.layout("custom") end)
+ssg.bind("alt-8", function()
+  -- Verify shared_rect was not mutated by compute() during a drag.
+  assert(shared_rect.x == 0 and shared_rect.y == 30 and shared_rect.w == 500 and shared_rect.h == 400,
+         "shared_rect mutated")
+end)
+)");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-9");
+  sim.open(3);  // calls custom.add, populates custom ws.tree, ws.sparse, ws.extra and calls save()
+  // Trigger on_changed -> compute() with shared_rect returned for all windows.
+  sim.drag(1, {10, 40, 480, 380}, 100, 100);
+  sim.key("alt-8");
+  // Reload while on custom layout: custom tree and sparse table with hole+named key must round-trip.
+  CHECK(sim.world.store["ssg.tile"].find("custom") != std::string::npos);
+  CHECK(sim.world.store["ssg.tile"].find("note") != std::string::npos);
+  sim.load();
+  // Switch back to bsp and reload: extension fields (ws.extra, ws.sparse) must survive.
+  sim.key("alt-1");
+  CHECK(sim.world.store["ssg.tile"].find(R"(["extra"]=42)") != std::string::npos);
+  CHECK(sim.world.store["ssg.tile"].find("note") != std::string::npos);
+  sim.load();
+  sim.key("alt-1");
+  CHECK(sim.world.store["ssg.tile"].find(R"(["extra"]=42)") != std::string::npos);
+  CHECK(sim.world.store["ssg.tile"].find(R"(["note"]="keep")") != std::string::npos);
+
+  // Overriding built-in stack or bsp arrange callbacks must be honored.
+  Sim custom_stack("stack", R"(
+local orig = tile.layouts.stack.arrange
+tile.layouts.stack.arrange = function(ws, ids, area)
+  local out = orig(ws, ids, area)
+  for id in pairs(out) do out[id] = { x = area.x, y = area.y, w = 320, h = 240 } end
+  return out
+end
+)");
+  custom_stack.open(1);
+  CHECK(custom_stack.frame(1).w == doctest::Approx(310));
+  CHECK(custom_stack.frame(1).h == doctest::Approx(230));
+
+  Sim custom_bsp("bsp", R"(
+local orig = tile.layouts.bsp.arrange
+tile.layouts.bsp.arrange = function(ws, ids, area)
+  local out = orig(ws, ids, area)
+  for id in pairs(out) do out[id] = { x = area.x, y = area.y, w = 420, h = 320 } end
+  return out
+end
+)");
+  custom_bsp.open(1);
+  CHECK(custom_bsp.frame(1).w == doctest::Approx(410));
+  CHECK(custom_bsp.frame(1).h == doctest::Approx(310));
+}
