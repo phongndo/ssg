@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <format>
 #include <map>
 #include <memory>
@@ -97,11 +98,91 @@ WindowId id_of(AXUIElementRef element) {
   return id;
 }
 
+CFArrayRef window_attrs() {
+  static CFArrayRef attrs = [] {
+    const void* keys[] = {
+        kAXRoleAttribute, kAXSubroleAttribute,   kAXTitleAttribute,     kAXPositionAttribute,
+        kAXSizeAttribute, kAXMinimizedAttribute, CFSTR("AXFullScreen"),
+    };
+    return CFArrayCreate(nullptr, keys, 7, &kCFTypeArrayCallBacks);
+  }();
+  return attrs;
+}
+
+CFArrayRef frame_attrs() {
+  static CFArrayRef attrs = [] {
+    const void* keys[] = {kAXPositionAttribute, kAXSizeAttribute};
+    return CFArrayCreate(nullptr, keys, 2, &kCFTypeArrayCallBacks);
+  }();
+  return attrs;
+}
+
+bool ax_point_or_size(CFTypeRef v, AXValueType type, void* out) {
+  return v && CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetType((AXValueRef)v) == type &&
+         AXValueGetValue((AXValueRef)v, type, out);
+}
+
+bool ax_bool(CFTypeRef v) {
+  return v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v);
+}
+
+std::optional<Rect> read_frame(AXUIElementRef element) {
+  CFArrayRef raw = nullptr;
+  if (AXUIElementCopyMultipleAttributeValues(element, frame_attrs(), 0, &raw) == kAXErrorSuccess && raw) {
+    CF<CFArrayRef> values(raw);
+    if (CFArrayGetCount(values.get()) == 2) {
+      CGPoint origin{};
+      CGSize size{};
+      if (ax_point_or_size(CFArrayGetValueAtIndex(values.get(), 0), kAXValueTypeCGPoint, &origin) &&
+          ax_point_or_size(CFArrayGetValueAtIndex(values.get(), 1), kAXValueTypeCGSize, &size)) {
+        return Rect{origin.x, origin.y, size.width, size.height};
+      }
+      return std::nullopt;
+    }
+  }
+  CGPoint origin{};
+  CGSize size{};
+  auto pos = copy(element, kAXPositionAttribute);
+  auto sz = copy(element, kAXSizeAttribute);
+  if (ax_point_or_size(pos.get(), kAXValueTypeCGPoint, &origin) &&
+      ax_point_or_size(sz.get(), kAXValueTypeCGSize, &size)) {
+    return Rect{origin.x, origin.y, size.width, size.height};
+  }
+  return std::nullopt;
+}
+
 // Reads a window, or nothing if `element` is not one: Finder's desktop, for
 // one, comes back among its windows as a scroll area. A window whose position
 // or size cannot be read is nothing too, unless `framed` asks for it anyway:
 // then *framed says whether its frame is real.
 std::optional<Window> read_window(AXUIElementRef element, Pid pid, bool* framed = nullptr) {
+  CFArrayRef raw = nullptr;
+  if (AXUIElementCopyMultipleAttributeValues(element, window_attrs(), 0, &raw) == kAXErrorSuccess && raw) {
+    CF<CFArrayRef> values(raw);
+    if (CFArrayGetCount(values.get()) == 7) {
+      CFTypeRef role = CFArrayGetValueAtIndex(values.get(), 0);
+      if (!role || CFGetTypeID(role) != CFStringGetTypeID() || !CFEqual(role, kAXWindowRole)) return std::nullopt;
+      Window w;
+      w.id = id_of(element);
+      if (w.id == 0) return std::nullopt;
+      w.pid = pid;
+      CFTypeRef subrole = CFArrayGetValueAtIndex(values.get(), 1);
+      w.standard = subrole && CFGetTypeID(subrole) == CFStringGetTypeID() && CFEqual(subrole, kAXStandardWindowSubrole);
+      w.title = text(CFArrayGetValueAtIndex(values.get(), 2), kMaxTitle);
+      CGPoint origin{};
+      CGSize size{};
+      bool read = ax_point_or_size(CFArrayGetValueAtIndex(values.get(), 3), kAXValueTypeCGPoint, &origin) &&
+                  ax_point_or_size(CFArrayGetValueAtIndex(values.get(), 4), kAXValueTypeCGSize, &size);
+      if (framed) *framed = read;
+      if (!read && !framed) return std::nullopt;
+      w.frame = {origin.x, origin.y, size.width, size.height};
+      w.minimized = ax_bool(CFArrayGetValueAtIndex(values.get(), 5));
+      w.fullscreen = ax_bool(CFArrayGetValueAtIndex(values.get(), 6));
+      w.space = spaces::of_window(w.id);
+      return w;
+    }
+  }
+
   auto role = copy(element, kAXRoleAttribute);
   if (!role || !CFEqual(role.get(), kAXWindowRole)) return std::nullopt;
   Window w;
@@ -115,7 +196,7 @@ std::optional<Window> read_window(AXUIElementRef element, Pid pid, bool* framed 
   CGSize size{};
   auto value_of = [&](CFStringRef name, AXValueType type, void* out) {
     auto v = copy(element, name);
-    return v && CFGetTypeID(v.get()) == AXValueGetTypeID() && AXValueGetValue((AXValueRef)v.get(), type, out);
+    return ax_point_or_size(v.get(), type, out);
   };
   bool read = value_of(kAXPositionAttribute, kAXValueTypeCGPoint, &origin) &&
               value_of(kAXSizeAttribute, kAXValueTypeCGSize, &size);
@@ -154,10 +235,16 @@ namespace {
 // One watched app. Fields marked "queue" are used on `queue` only.
 class App : public std::enable_shared_from_this<App> {
  public:
+  static dispatch_queue_t make_queue(Pid pid) {
+    char label[32];
+    std::snprintf(label, sizeof label, "dev.ssg.ax.%d", pid);
+    return dispatch_queue_create(label, serial_queue());
+  }
+
   App(Pid pid, Post post)
       : pid_(pid),
         post_(std::move(post)),
-        queue_(dispatch_queue_create(std::format("dev.ssg.ax.{}", pid).c_str(), serial_queue())),
+        queue_(make_queue(pid)),
         reading_(CFSetCreateMutable(nullptr, 0, &kCFTypeSetCallBacks)) {}
 
   ~App() { CFRelease(reading_); }  // ARC releases the queue
@@ -436,15 +523,15 @@ class App : public std::enable_shared_from_this<App> {
       post_(WindowFramed{id, seq, std::nullopt, "no such window", now()});
       return;
     }
-    auto before = read_window(element, pid_);
+    auto before = read_frame(element);
     if (!before) {
       post_(WindowFramed{id, seq, std::nullopt, "the window could not be read", now()});
       return;
     }
     CGPoint origin{target.x, target.y};
     CGSize size{target.w, target.h};
-    bool resize = before->frame.w != target.w || before->frame.h != target.h;
-    bool move = before->frame.x != target.x || before->frame.y != target.y;
+    bool resize = before->w != target.w || before->h != target.h;
+    bool move = before->x != target.x || before->y != target.y;
     // With AXEnhancedUserInterface on (VoiceOver and some tools set it),
     // Chromium and Electron apps animate a resize: ~90 ms on screen instead of
     // ~9 (Helium, Spotify; measured December 2026). Turn it off for the set
@@ -600,9 +687,12 @@ struct Windows::Impl {
 };
 
 std::unique_ptr<Windows> Windows::start(Post post) {
-  // One timeout for every element ssg creates.
-  CF<AXUIElementRef> system(AXUIElementCreateSystemWide());
-  AXUIElementSetMessagingTimeout(system.get(), kMessagingTimeout);
+  // One timeout for every element ssg creates (process-global).
+  static std::once_flag timeout_once;
+  std::call_once(timeout_once, [] {
+    CF<AXUIElementRef> system(AXUIElementCreateSystemWide());
+    AXUIElementSetMessagingTimeout(system.get(), kMessagingTimeout);
+  });
 
   auto impl = std::make_unique<Impl>();
   impl->post = std::move(post);
