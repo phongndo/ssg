@@ -17,9 +17,23 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      # The released binary, which nix/release.json pins. The release workflow
+      # writes that file, so until the first release there is no package.
+      packages.aarch64-darwin = nixpkgs.lib.optionalAttrs (builtins.pathExists ./nix/release.json) rec {
+        ssg = nixpkgs.legacyPackages.aarch64-darwin.callPackage ./nix/release.nix { };
+        default = ssg;
+      };
+
+      overlays.default = final: _prev: {
+        ssg = final.callPackage ./nix/release.nix { };
+      };
+
+      homeModules.default = import ./nix/home-module.nix self.packages;
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.callPackage ./nix/devshell.nix { };
-        ci = pkgs.callPackage ./nix/devshell.nix { full = false; };
+        ci = pkgs.callPackage ./nix/devshell.nix { kind = "ci"; };
+        build = pkgs.callPackage ./nix/devshell.nix { kind = "build"; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);

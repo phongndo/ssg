@@ -3,55 +3,84 @@
 A fast, headless, keyboard-driven window manager for macOS, scriptable from Lua,
 the shell and agents. It works with System Integrity Protection on.
 
-v0.1 switches apps and places windows: summon an app by key, return to the
-previous one, focus a window, move and resize it. Keys can run Lua functions
-built from these primitives, so features such as snapping and marks live in
-your config. Layouts and layers come next; see [docs/design.md](docs/design.md).
+Summon an app by key, return to the previous one, tile or stack the windows of
+each Desktop, and bind keys to Lua functions built from the same pieces.
+[docs/design.md](docs/design.md) says how it works and what comes next.
 
-## Build
+## Install
+
+ssg needs macOS 14 or later, on Apple silicon or Intel. Every way below installs
+the same signed build from [Releases](https://github.com/phongndo/ssg/releases).
+
+| | |
+|---|---|
+| Homebrew | `brew install phongndo/tap/ssg` |
+| Script | `curl -fsSL https://github.com/phongndo/ssg/releases/latest/download/install.sh \| sh` |
+| Nix | `nix profile add github:phongndo/ssg` (Apple silicon) |
+
+The script checks the download, puts ssg in `~/.local/share/ssg` and links it
+from `~/.local/bin/ssg`. Then run:
 
 ```sh
-nix develop                     # or direnv; the shell works on macOS and Linux
-cmake --preset release && cmake --build --preset release
-just test asan                  # build a preset and run its tests (debug, release, asan, tsan)
-just lint                       # formatting, the Lua checked by its language server, shell, workflows
-just tidy                       # clang-tidy, every source at once
-just format                     # format the C++, shell and Nix in place
+ssg service start
 ```
 
-CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs these same
-tasks, every job at once: lint, clang-tidy, the four presets on macOS, debug
-and asan on Linux, and a minute of each fuzzer.
+It runs ssg now and at login, and writes a starter config to
+`~/.config/ssg/init.lua` if you have none. Turn on ssg in the Accessibility
+settings it opens; the keys work as soon as you do. Try <kbd>alt</kbd>-<kbd>f</kbd>
+for Finder and <kbd>alt</kbd>-<kbd>q</kbd> to go back, then make
+[the config](#use) yours.
 
-On Linux, `-DSSG_FUZZ=ON` adds two libFuzzer targets: `ssg_proto_fuzz` for the
-request and reply parsers, and `ssg_reduce_fuzz`, which drives the reducer
-with event sequences and checks its invariants after every step.
+### Update and remove
 
-Builds on Linux produce the client and run every test. The daemon is macOS only.
+Update with `brew upgrade ssg`, the script again, or `nix profile upgrade ssg`,
+then move the running ssg to the new version:
 
-## Layout
-
-```
-include/ssg/ssg.hpp   libssg's interface: ssg::run, all the binary calls
-src/main.cpp          the binary: hands its arguments to libssg
-src/core/             state, events, effects and the pure reducer (no OS calls)
-src/proto/            JSON-RPC: requests to commands, results to JSON
-src/record/           recordings of the reducer's events, for `ssg replay`
-src/ipc/              the unix socket server and client
-src/config/           the Lua config, and lua/ssg/tile.lua: the layouts, built in
-src/platform/         macOS: keyboard event tap, NSWorkspace, SkyLight
-src/daemon/           runs the reducer and performs its effects
-src/cli/              the command line, its output, `ssg bench` and `ssg replay`
-third_party/lua/      Lua 5.4, compiled as C++
+```sh
+ssg service restart
 ```
 
-Each module keeps its tests beside its code (`*_test.cpp`) and has its own
-`CMakeLists.txt`. [docs/design.md](docs/design.md) explains how they fit.
+macOS keeps the Accessibility permission across updates. To remove ssg, run
+`ssg service stop` first, then `brew uninstall ssg`, `nix profile remove ssg`, or
+`rm -r ~/.local/share/ssg ~/.local/bin/ssg`.
+
+### Home Manager
+
+The flake has a module that installs ssg, writes its config and runs it at
+login, in place of `ssg service`:
+
+```nix
+# flake inputs
+ssg = {
+  url = "github:phongndo/ssg";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+
+# Home Manager configuration
+imports = [ inputs.ssg.homeModules.default ];
+programs.ssg = {
+  enable = true;
+  config = ./init.lua; # or the Lua itself, or leave it out and write the file yourself
+};
+```
+
+### Verify a download
+
+Each release file has a [build provenance attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations),
+which ties it to this repository's release workflow:
+
+```sh
+gh attestation verify ssg-v0.1.0-macos-universal.tar.gz --repo phongndo/ssg
+```
+
+ssg is signed, but not notarized by Apple. The installs above are not affected; if
+you download the archive in a browser, macOS refuses to open it until you run
+`xattr -dr com.apple.quarantine` on the folder.
 
 ## Use
 
 ```sh
-ssg daemon                      # runs in the foreground; Ctrl-C stops it
+ssg service start               # runs ssg now and at login; also stop, restart, status and log
 ssg doctor                      # permissions, event tap, config
 ssg summon md.obsidian          # md.obsidian in front in 3.9 ms (via activate)
 ssg summon com.spotify.client   # closed to the background? reopened, as the Dock does
@@ -118,7 +147,7 @@ Functions read apps, windows and screens as they were when the key was
 pressed. Frames are in points from the top left of the main display. Lua state, such
 as a mark, lasts until the config reloads. Commands a function issues run after
 it returns, in order. A command from a key or a hook that fails is logged
-(`ssg-mode log`).
+(`ssg service log`).
 
 Layouts are written in Lua on these pieces. The ones that ship with ssg are
 in the `ssg.tile` module; each Desktop has its own:
@@ -154,16 +183,21 @@ is flagged as you type. Point the server at them with a `.luarc.json` beside
 ```json
 {
   "runtime.version": "Lua 5.4",
-  "workspace.library": ["/path/to/ssg/src/config/lua"]
+  "workspace.library": ["/opt/homebrew/share/ssg/lua"]
 }
 ```
 
+That is where Homebrew puts them on Apple silicon; elsewhere it is
+`/usr/local/share/ssg/lua` (Homebrew on Intel), `~/.local/share/ssg/share/ssg/lua`
+(the script), `~/.nix-profile/share/ssg/lua` (Nix), or `src/config/lua` in a
+checkout.
+
 ## Permissions
 
-The daemon needs Accessibility, for its keyboard event tap. Started from a
-terminal, it runs on the terminal's grant, and `ssg doctor` says which app's.
-Started by launchd, it needs a grant of its own. macOS ties that grant to the
-binary, so after a rebuild to a new path, macOS asks again.
+ssg needs Accessibility, for its keyboard event tap and to move windows. Under
+`ssg service` it has a grant of its own, which macOS ties to ssg's bundle id and
+signing certificate, so updates keep it. Run as `ssg daemon` in a terminal, it uses
+the terminal's grant instead; `ssg doctor` says which app's.
 
 ## Security
 
@@ -172,9 +206,72 @@ answers only your own user. Anything your config starts (Lua's `os.execute`,
 `io.popen`) runs with ssg's Accessibility grant, so treat `init.lua` like your
 shell profile: only you should be able to write it.
 
-## Running it as your window manager
+## Recording a bug
 
-`scripts/ssg-mode` runs the dev build under launchd and keeps it up to date.
+```sh
+ssg service start --record ~/Library/Logs/ssg-events.jsonl
+```
+
+restarts ssg so that it writes every event its reducer sees to that file,
+readable only by you, at most 256 MiB. `ssg service start` alone stops recording. When ssg restarts, after a crash or an update, the
+recording so far moves to `FILE.prev` and a new one starts. `ssg replay FILE`
+runs it through the same reducer and checks ssg's invariants after every
+event; `--trace` lists each event and what it caused.
+
+A recording holds the running apps (bundle ids and paths), window ids and
+frames, screens, the config's path and any error loading it, commands and
+their parameters, bound key presses and click times. The recorder blanks
+window title fields and pointer coordinates and redacts `store.set` values,
+including values supplied by Lua and key bindings. Store keys, other command
+parameters and error messages can contain text supplied by your config.
+
+## Development
+
+```sh
+nix develop                     # or direnv; the shell works on macOS and Linux
+cmake --preset release && cmake --build --preset release
+just test asan                  # build a preset and run its tests (debug, release, asan, tsan)
+just lint                       # formatting, the Lua checked by its language server, shell, workflows
+just tidy                       # clang-tidy, every source at once
+just format                     # format the C++, shell and Nix in place
+```
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs these same
+tasks, every job at once: lint, clang-tidy, the release, asan and tsan presets on
+macOS, debug and asan on Linux, and a minute of each fuzzer.
+[docs/releasing.md](docs/releasing.md) says how to make a release.
+
+On Linux, `-DSSG_FUZZ=ON` adds two libFuzzer targets: `ssg_proto_fuzz` for the
+request and reply parsers, and `ssg_reduce_fuzz`, which drives the reducer
+with event sequences and checks its invariants after every step.
+
+Builds on Linux produce the client and run every test. The daemon is macOS only.
+
+### Layout
+
+```
+include/ssg/ssg.hpp   libssg's interface: ssg::run, all the binary calls
+src/main.cpp          the binary: hands its arguments to libssg
+src/core/             state, events, effects and the pure reducer (no OS calls)
+src/proto/            JSON-RPC: requests to commands, results to JSON
+src/record/           recordings of the reducer's events, for `ssg replay`
+src/ipc/              the unix socket server and client
+src/config/           the Lua config, and lua/ssg/tile.lua: the layouts, built in
+src/platform/         macOS: keyboard event tap, NSWorkspace, SkyLight
+src/daemon/           runs the reducer and performs its effects
+src/cli/              the command line, its output, `ssg bench` and `ssg replay`
+third_party/lua/      Lua 5.4, compiled as C++
+packaging/            what makes the binary a signed app bundle
+nix/                  the dev shells, the Nix package and the Home Manager module
+```
+
+Each module keeps its tests beside its code (`*_test.cpp`) and has its own
+`CMakeLists.txt`. [docs/design.md](docs/design.md) explains how they fit.
+
+### Running your build as your window manager
+
+`scripts/ssg-mode` runs the dev build under launchd and keeps it up to date. It
+and `ssg service` manage the same launchd job, so the last one used wins.
 
 ```sh
 ssg-mode on        # build, install to ~/.local/bin/ssg (signed), run under launchd
@@ -193,23 +290,7 @@ config with the new build before restarting, and stops if it does not load,
 so an update never leaves you without keys. Methods that were removed say
 what replaced them: `mark.set` and `mark.jump` are a few lines of Lua now.
 
-### Recording a bug
-
-`ssg-mode record` restarts ssg so that it writes every event its reducer sees
-to a file (by default `~/Library/Logs/ssg-events.jsonl`, readable only by
-you, at most 256 MiB). When ssg restarts, after a crash or an update, the
-recording so far moves to `FILE.prev` and a new one starts. `ssg replay FILE`
-runs it through the same reducer and checks ssg's invariants after every
-event; `--trace` lists each event and what it caused.
-
-A recording holds the running apps (bundle ids and paths), window ids and
-frames, screens, the config's path and any error loading it, commands and
-their parameters, bound key presses and click times. The recorder blanks
-window title fields and pointer coordinates and redacts `store.set` values,
-including values supplied by Lua and key bindings. Store keys, other command
-parameters and error messages can contain text supplied by your config.
-`ssg-mode record off` stops recording.
-
 ## License
 
-[MIT](LICENSE). Lua is MIT too; see [third_party/lua/LICENSE](third_party/lua/LICENSE).
+[MIT](LICENSE). The libraries ssg is built with are MIT too; see
+[packaging/THIRD_PARTY_LICENSES](packaging/THIRD_PARTY_LICENSES).

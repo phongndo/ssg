@@ -1,0 +1,96 @@
+# Installs the latest release each way the README gives and checks what runs:
+# after a release, and daily, so that a channel that breaks or falls behind
+# fails here before someone finds it.
+name: Installs
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 9 * * *"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  latest:
+    name: Latest release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      fresh: ${{ steps.find.outputs.fresh }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - id: find
+        run: |
+          release=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --json tagName,publishedAt,isLatest --jq '.[] | select(.isLatest)')
+          [[ -n "$release" ]] || { echo "::notice::Nothing has been released yet"; exit 0; }
+          # The tap looks for a release every hour; allow it three.
+          jq -r '"version=\(.tagName[1:])", "fresh=\(now - (.publishedAt | fromdate) < 10800)"' <<< "$release" |
+            tee -a "$GITHUB_OUTPUT"
+      - name: The release workflow built every file
+        if: steps.find.outputs.version != ''
+        env:
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir release
+          (cd release && sha256sum --check SHA256SUMS)
+          for file in release/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-ref refs/heads/main \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          done
+
+  install:
+    name: ${{ matrix.channel }} (${{ matrix.os }})
+    needs: latest
+    if: needs.latest.outputs.version != ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [script, homebrew, nix]
+        os: [macos-15, macos-26, macos-15-intel]
+        exclude:
+          # nixpkgs no longer supports Intel Macs.
+          - { channel: nix, os: macos-15-intel }
+    env:
+      VERSION: ${{ needs.latest.outputs.version }}
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ needs.latest.outputs.version }}
+          persist-credentials: false
+      - if: matrix.channel == 'script'
+        run: |
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - if: matrix.channel == 'homebrew'
+        env:
+          FRESH: ${{ needs.latest.outputs.fresh }}
+        run: |
+          brew tap phongndo/tap
+          formula="$(brew --repository phongndo/tap)/Formula/ssg.rb"
+          if ! grep -qF "version \"$VERSION\"" "$formula"; then
+            [[ "$FRESH" == true ]] || { echo "::error::The tap does not have $VERSION"; exit 1; }
+            echo "::notice::The tap has yet to pick up $VERSION"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          brew install phongndo/tap/ssg
+      - if: matrix.channel == 'nix'
+        uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+      - if: matrix.channel == 'nix'
+        run: |
+          [[ "$(nix run "github:$GITHUB_REPOSITORY/v$VERSION" -- --version)" == "ssg $VERSION" ]]
+          nix profile add "github:$GITHUB_REPOSITORY"
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+      - if: env.SKIP == ''
+        run: scripts/check-install "$VERSION" released

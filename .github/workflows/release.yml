@@ -1,0 +1,192 @@
+# Publishes the version on main; docs/releasing.md says how to make one.
+#
+# The archive is built, signed and installed on every supported system before
+# anything is published. It is then staged in a draft, and from there on the
+# draft is the release: if a later step fails, running this again carries on
+# with the same archive and never builds another. The tag is the source plus
+# nix/release.json, so the flake at a tag installs that version.
+name: Release
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Find what to release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write # only those who can write see drafts
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      source: ${{ steps.find.outputs.source }}
+      staged: ${{ steps.find.outputs.staged }}
+      tested: ${{ steps.find.outputs.tested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Run this on main"; exit 1; }
+          scripts/release.sh notes > /dev/null
+          version=$(scripts/release.sh version)
+          export TAG="v$version"
+          wanted=$(scripts/release.sh assets | wc -l)
+          found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
+            .[] | select(.tag_name == env.TAG) |
+            "\(.id) \(.draft) \([.assets[] | select(.state == "uploaded")] | length) \(.target_commitish)"')
+          [[ $(grep -c . <<< "$found") -le 1 ]] || { echo "::error::More than one release is $TAG"; exit 1; }
+          read -r id draft files source <<< "$found" || true
+          if [[ "$draft" == false ]]; then
+            echo "::error::$TAG is already published. Start the next version with scripts/release.sh bump."
+            exit 1
+          fi
+          staged=false
+          if [[ -n "$id" && "$files" -eq "$wanted" ]]; then
+            echo "::notice::Carrying on with the draft $TAG, built from $source"
+            staged=true
+          else
+            # A draft with files missing is an upload that was cut short.
+            [[ -z "$id" ]] || gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+            source=$GITHUB_SHA
+          fi
+          passed=$(gh run list --workflow ci.yml --commit "$source" --status success --json databaseId --jq length)
+          {
+            echo "version=$version"
+            echo "source=$source"
+            echo "staged=$staged"
+            echo "tested=$([[ "$passed" -gt 0 ]] && echo true || echo false)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    name: CI
+    needs: prepare
+    # CI on main has usually passed on this commit already.
+    if: needs.prepare.outputs.staged == 'false' && needs.prepare.outputs.tested == 'false'
+    uses: ./.github/workflows/ci.yml
+
+  dist:
+    name: Distribution
+    needs: prepare
+    if: needs.prepare.outputs.staged == 'false'
+    uses: ./.github/workflows/dist.yml
+    with:
+      release: true
+    secrets:
+      SSG_SIGNING_P12: ${{ secrets.SSG_SIGNING_P12 }}
+      SSG_SIGNING_PASSWORD: ${{ secrets.SSG_SIGNING_PASSWORD }}
+
+  stage:
+    name: Stage the draft
+    needs: [prepare, test, dist]
+    if: >-
+      !cancelled() && needs.dist.result == 'success' &&
+      (needs.test.result == 'success' || needs.prepare.outputs.tested == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SOURCE: ${{ needs.prepare.outputs.source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ssg-dist
+          path: dist
+      - name: Write the checksum, the formula and the install script
+        run: |
+          rm dist/ssg_tests
+          scripts/release.sh metadata
+          ruby -c dist/ssg.rb
+          sh -n dist/install.sh
+          diff <(scripts/release.sh assets | sort) <(find dist -type f -printf '%P\n' | sort)
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Create the draft
+        run: |
+          scripts/release.sh notes > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" dist/* --draft --target "$SOURCE" --title "ssg $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+
+  publish:
+    name: Publish
+    needs: [prepare, stage]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.stage.result == 'success' || needs.prepare.outputs.staged == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+          persist-credentials: false
+      - name: Tag the source with the hash of its release
+        run: |
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir dist
+          (cd dist && sha256sum --check SHA256SUMS)
+          scripts/release.sh metadata
+          remote="https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          if git fetch --quiet --depth 1 "$remote" "refs/tags/v$VERSION" 2>/dev/null; then
+            git show FETCH_HEAD:nix/release.json | cmp - nix/release.json
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add nix/release.json
+            git commit --quiet -m "Pin ssg $VERSION"
+            git push --quiet "$remote" "HEAD:refs/tags/v$VERSION"
+          fi
+          # main may have moved on, so the pin goes on top of what is there.
+          git clone --quiet --depth 1 "$remote" "$RUNNER_TEMP/main"
+          cp nix/release.json "$RUNNER_TEMP/release.json"
+      - name: Publish the release
+        run: gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+      - name: Point the flake on main at it
+        working-directory: ${{ runner.temp }}/main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for _ in 1 2 3; do
+            cp "$RUNNER_TEMP/release.json" nix/release.json
+            git add nix/release.json
+            git diff --cached --quiet && exit 0
+            git commit --quiet -m "Pin ssg $VERSION"
+            git push --quiet && exit 0
+            git fetch --quiet origin main
+            git reset --quiet --hard origin/main
+          done
+          exit 1
+
+  installs:
+    name: Installs
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    uses: ./.github/workflows/installs.yml

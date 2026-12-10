@@ -1,6 +1,6 @@
-# The C++ toolchain for each platform: compilers, clangd, clang-format and
-# clang-tidy, plus the environment that points them at the right headers,
-# and, apart, a debugger.
+# The C++ toolchain for each platform: the compiler, the environment that
+# points it at the right headers, and, apart, what only people and checks
+# need: clangd, clang-format and clang-tidy, and a debugger.
 #
 # macOS uses Xcode's clang and SDK. ssg's platform layer is Objective-C++
 # against AppKit and the current macOS SDK, which nixpkgs' Apple SDK trails.
@@ -25,9 +25,12 @@ let
   xcrun = "/usr/bin/env -u SDKROOT -u DEVELOPER_DIR /usr/bin/xcrun";
 
   darwin = {
-    packages = [
+    compiler = [
       (writeShellScriptBin "clang" ''exec /usr/bin/clang "$@"'')
       (writeShellScriptBin "clang++" ''exec /usr/bin/clang++ "$@"'')
+    ];
+
+    tools = [
       (writeShellScriptBin "clangd" ''
         resource_dir="$(${xcrun} clang -print-resource-dir)" || exit 1
         exec "${llvm.clang-tools}/bin/clangd-unwrapped" \
@@ -72,9 +75,9 @@ let
   '';
 
   linux = {
-    # The wrappers come first: llvm.clang puts the unwrapped clang package,
-    # with its own clangd, clang-tidy and clang-format, on PATH after itself.
-    packages = [
+    compiler = [ llvm.clang ];
+
+    tools = [
       (writeShellScriptBin "clangd" ''
         exec "${llvm.clang-tools}/bin/clangd" \
           --query-driver="${llvm.clang}/bin/clang++,${llvm.clang}/bin/clang" \
@@ -88,7 +91,6 @@ let
         exec "${llvm.clang-tools}/bin/clang-tidy-unwrapped" "''${args[@]}" "$@"
       '')
       (writeShellScriptBin "clang-format" ''exec "${llvm.clang-tools}/bin/clang-format-unwrapped" "$@"'')
-      llvm.clang
     ];
 
     debugger = [ llvm.lldb ];

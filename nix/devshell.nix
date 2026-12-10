@@ -1,9 +1,12 @@
-# The development shell: the platform's C++ toolchain plus the build, task,
-# lint and Nix tools shared by every system. With `full = false` it is the CI
-# shell: the same tools without the debugger and editor servers it does not
-# use, so it downloads less.
+# The development shells, all with the same versions of what they share:
+#
+#   full    everything, with the debugger and editor servers
+#   ci      what `just lint` and `just tidy` need too
+#   build   only what builds and tests ssg: a tenth of the download
+#
+# git is in the first alone, since on macOS it brings Python and all of LLVM.
 {
-  full ? true,
+  kind ? "full",
   lib,
   callPackage,
   mkShellNoCC,
@@ -30,25 +33,33 @@ in
 # No default compiler: each platform's toolchain supplies its own, and
 # stdenv's would otherwise come first on PATH and set its own flags.
 mkShellNoCC {
+  # The tools come before the compiler: llvm.clang puts the unwrapped clang
+  # package, with its own clangd, clang-tidy and clang-format, on PATH after
+  # itself.
   packages =
-    toolchain.packages
+    lib.optionals (kind != "build") (
+      toolchain.tools
+      ++ [
+        # just lint
+        actionlint
+        lua-language-server
+        nixfmt
+        shellcheck
+        shfmt
+      ]
+    )
+    ++ toolchain.compiler
     ++ [
       ccache
       cmake
-      git
       jq
       just
       ninja
-      nixfmt
-      # just lint
-      actionlint
-      lua-language-server
-      shellcheck
-      shfmt
     ]
-    ++ lib.optionals full (
+    ++ lib.optionals (kind == "full") (
       toolchain.debugger
       ++ [
+        git
         hk
         nixd
       ]

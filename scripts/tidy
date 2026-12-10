@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Runs clang-tidy on one source, for `just tidy`: scripts/tidy PRESET FILE
+#
+# A source that passes leaves a stamp in .cache/tidy named after all that
+# clang-tidy saw: the preprocessed source, with its comments (NOLINT) and
+# macros, the checks and clang-tidy itself. While that stands, it is skipped.
+set -euo pipefail
+
+preset=$1 file=$2
+read -r directory command < <(
+  jq -r --arg file "$file" 'first(.[] | select(.file == $file)) | "\(.directory) \(.command)"' \
+    "build/$preset/compile_commands.json"
+)
+key=$(
+  {
+    cat .clang-tidy
+    command -v clang-tidy
+    (cd "$directory" && eval "$command -E -C -dD -o - -Wno-unused-command-line-argument")
+  } | shasum -a 256 | cut -d ' ' -f 1
+)
+[[ -e .cache/tidy/$key ]] && exit 0
+clang-tidy -p "build/$preset" --quiet "$file"
+mkdir -p .cache/tidy
+touch ".cache/tidy/$key"

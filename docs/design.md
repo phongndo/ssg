@@ -293,6 +293,27 @@ summon ─────┼── running ──▶ Activating ──(150 ms)─�
 - The reply's `via` field says which path worked. `ssg bench` collects those
   fields.
 
+### Distribution
+
+- **The daemon is an app bundle.** macOS keys an Accessibility grant to a bundle
+  id for an app, and to the path for a bare executable (TCC's `client_type` 0
+  and 1). Homebrew and Nix give each version its own path, so a bare `ssg`
+  would lose its grant on every update. Releases therefore hold
+  `libexec/ssg.app`, and `bin/ssg` links into it. macOS attributes the process
+  to the bundle even when launchd starts it through that link.
+- **One certificate, for good.** The grant also records the code requirement of
+  the build it was given to: `dev.ssg` signed by the certificate in
+  `packaging/certificate.pem`. Checked on macOS 27: a second build at another
+  path, with the same id and certificate, held the grant without asking. The
+  certificate is self-signed, as yabai's and AeroSpace's are; a Developer ID
+  would add notarization and cost every user one new grant.
+- **Hardened runtime,** so that no other process can load code into one that
+  holds Accessibility (`DYLD_INSERT_LIBRARIES`). The one entitlement lets
+  scripts a config starts send Apple events, which macOS would otherwise refuse
+  without asking.
+- **`ssg service` names its program as you called it,** not where the link
+  leads, so launchd follows a package manager's link to the new version.
+
 ## Protocol
 
 Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
@@ -353,8 +374,8 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
 - **CI runs every check at once** (.github/workflows/ci.yml): formatting,
   lua-language-server over ssg.tile and the example config against the
   types of the `ssg` API (src/config/lua/meta), shellcheck, actionlint,
-  clang-tidy with its bug-finding checks, the four presets on macOS, debug
-  and asan on Linux, and a minute of each fuzzer. Each job runs a `just`
+  clang-tidy with its bug-finding checks, the release, asan and tsan presets
+  on macOS, debug and asan on Linux, and a minute of each fuzzer. Each job runs a `just`
   task in the flake's CI shell, so a failure reproduces locally with the
   same command and the same tools.
 - Replies never echo a client's raw bytes. Error messages quote at most a

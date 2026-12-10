@@ -1,0 +1,37 @@
+# Installs Nix and one of the flake's shells. The shell is cached whole, as a
+# profile that runs without evaluating nixpkgs, so a job is at work in seconds:
+#
+#   - uses: ./.github/actions/devshell
+#     with: { shell: build }
+#   - run: nix develop ~/.cache/devshell/profile -c just test debug
+name: Development shell
+description: Installs Nix and one of the flake's development shells
+
+inputs:
+  shell:
+    description: The shell, as nix/devshell.nix lists them
+    required: true
+  cache:
+    description: Whether to take the shell from the cache, and leave it there
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+    - if: inputs.cache == 'true'
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+      with:
+        primary-key: devshell-${{ inputs.shell }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/devshell.nix', 'nix/toolchain.nix') }}
+        paths: ~/.cache/devshell
+        # Keeps the shell, which the profile holds, and drops nixpkgs' source.
+        gc-max-store-size: 0
+    - shell: bash
+      env:
+        DEVSHELL: ${{ inputs.shell }}
+      run: |
+        profile=~/.cache/devshell/profile
+        if [[ ! -e $profile ]]; then
+          mkdir -p "${profile%/*}"
+          nix develop ".#$DEVSHELL" --profile "$profile" -c true
+        fi

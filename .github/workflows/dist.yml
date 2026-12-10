@@ -1,0 +1,165 @@
+# Builds the release archive, then installs it every way ssg is installed, on
+# each macOS and processor there is a runner for. Release publishes the very
+# archive this tested.
+name: Distribution
+
+on:
+  pull_request:
+    paths:
+      - .github/**
+      - CMakeLists.txt
+      - CMakePresets.json
+      - flake.*
+      - nix/**
+      - packaging/**
+      - scripts/**
+      - src/cli/service.cpp
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        description: Sign with the release certificate
+        type: boolean
+        default: false
+    secrets:
+      SSG_SIGNING_P12:
+      SSG_SIGNING_PASSWORD:
+
+concurrency:
+  group: dist-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and sign
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use the Xcode that releases are built with
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+      # Nothing here comes from a cache, which other runs can write to.
+      - uses: ./.github/actions/devshell
+        with:
+          shell: build
+          cache: "false"
+      - run: nix develop ~/.cache/devshell/profile -c just test dist
+      - name: Package
+        env:
+          RELEASE: ${{ inputs.release }}
+          SSG_SIGNING_P12: ${{ inputs.release && secrets.SSG_SIGNING_P12 || '' }}
+          SSG_SIGNING_PASSWORD: ${{ inputs.release && secrets.SSG_SIGNING_PASSWORD || '' }}
+        run: |
+          if [[ "$RELEASE" == true && -z "$SSG_SIGNING_P12" ]]; then
+            echo "::error::A release needs the SSG_SIGNING_P12 secret; see docs/releasing.md"
+            exit 1
+          fi
+          scripts/release.sh package build/dist/ssg
+          cp build/dist/ssg_tests dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ssg-dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 14
+
+  install:
+    name: Install (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and the newest macOS there are runners for, and Intel.
+        os: [macos-15, macos-26, macos-15-intel]
+    env:
+      RELEASED: ${{ inputs.release && 'released' || '' }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ssg-dist
+          path: dist
+      - name: Run the tests as built for the release
+        run: |
+          chmod +x dist/ssg_tests
+          dist/ssg_tests
+          rm dist/ssg_tests
+      - name: Check what the binary needs
+        run: |
+          mkdir "$RUNNER_TEMP/archive"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/archive" --strip-components 1
+          binary="$RUNNER_TEMP/archive/libexec/ssg.app/Contents/MacOS/ssg"
+          [[ $(lipo -archs "$binary") == "x86_64 arm64" ]]
+          for arch in arm64 x86_64; do
+            otool -arch "$arch" -l "$binary" | grep -q 'minos 14.0$' || { echo "::error::$arch needs another macOS"; exit 1; }
+            if otool -arch "$arch" -L "$binary" | tail -n +2 | grep -Ev '^\s*(/usr/lib/|/System/Library/)'; then
+              echo "::error::$arch links a library macOS does not have"
+              exit 1
+            fi
+          done
+      - name: Describe the release as if it were in dist
+        run: |
+          SSG_RELEASE_BASE_URL="file://$PWD/dist" scripts/release.sh metadata
+          echo "VERSION=$(scripts/release.sh version)" >> "$GITHUB_ENV"
+          echo "SSG_RELEASE_BASE_URL=file://$PWD/dist" >> "$GITHUB_ENV"
+
+      - name: Install script
+        run: |
+          sh dist/install.sh
+          sh dist/install.sh # again, as an update
+          PATH="$HOME/.local/bin:$PATH" scripts/check-install "$VERSION" "$RELEASED"
+          rm -r ~/.local/share/ssg ~/.local/bin/ssg
+      - name: Install script, given a damaged archive
+        run: |
+          cp -R dist "$RUNNER_TEMP/damaged"
+          echo >> "$(echo "$RUNNER_TEMP"/damaged/*.tar.gz)"
+          if SSG_RELEASE_BASE_URL="file://$RUNNER_TEMP/damaged" sh dist/install.sh; then
+            echo "::error::install.sh installed a damaged archive"
+            exit 1
+          fi
+          [[ ! -e ~/.local/bin/ssg ]]
+
+      - name: Homebrew
+        run: |
+          tap="$RUNNER_TEMP/tap"
+          mkdir -p "$tap/Formula"
+          cp dist/ssg.rb "$tap/Formula/"
+          git -C "$tap" init --quiet
+          git -C "$tap" add .
+          git -C "$tap" -c user.name=ci -c user.email=ci@example.invalid commit --quiet -m ssg
+          brew tap ssg/test "$tap"
+          brew trust --formula ssg/test/ssg 2>/dev/null || true
+          brew style ssg/test/ssg
+          brew install ssg/test/ssg
+          brew test ssg/test/ssg
+          scripts/check-install "$VERSION" "$RELEASED"
+          brew uninstall ssg
+
+      # nixpkgs no longer supports Intel Macs.
+      - if: runner.arch == 'ARM64'
+        uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+      - name: Nix
+        if: runner.arch == 'ARM64'
+        run: |
+          # A flake sees only files git knows. The archive has the hash the
+          # package asks for, so with it in the store nothing is downloaded.
+          git add --force --intent-to-add nix/release.json
+          nix-store --add-fixed sha256 dist/*.tar.gz
+          nix profile add .#ssg
+          PATH="$HOME/.nix-profile/bin:$PATH" scripts/check-install "$VERSION" "$RELEASED"
