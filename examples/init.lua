@@ -5,18 +5,20 @@
 -- Settings > Keyboard > Keyboard Shortcuts > Mission Control > "Switch to
 -- Desktop N".
 
--- Summon an app: bring it to the front with a window, or launch it.
+-- Summon an app: bring it to the front with a window, or launch it. These
+-- ship with macOS; add your own by bundle id, which a terminal will tell you:
+--   osascript -e 'id of app "Slack"'
 local apps = {
-  f = "net.imput.helium",
-  s = "com.tinyspeck.slackmacgap",
-  p = "com.spotify.client",
+  f = "com.apple.finder",
+  s = "com.apple.Safari",
+  t = "com.apple.Terminal",
   m = "com.apple.MobileSMS",
-  e = "com.apple.finder",
-  i = "com.fastmail.mac.Fastmail",
-  o = "md.obsidian",
-  d = "com.hnc.Discord",
-  r = "info.sioyek.sioyek",
-  c = "com.openai.codex",
+  e = "com.apple.mail",
+  n = "com.apple.Notes",
+  c = "com.apple.iCal",
+  r = "com.apple.reminders",
+  p = "com.apple.Music",
+  o = "com.apple.Photos",
 }
 for key, app in pairs(apps) do
   ssg.bind("alt-" .. key, "summon", { app = app })

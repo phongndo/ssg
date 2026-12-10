@@ -56,6 +56,10 @@ void print_result(std::string_view method, const std::string& result) {
     auto& findings = v["findings"].get_array();
     if (!findings.empty()) std::println("");
     for (auto& f : findings) std::println("- {}", f.get<std::string>());
+    if (text(v, "version") != kVersion) {
+      std::println("- This is ssg {}, but the daemon still runs {}; `ssg service restart` moves it to this one.",
+                   kVersion, text(v, "version"));
+    }
   } else {
     std::println("{}", proto::pretty(result));
   }

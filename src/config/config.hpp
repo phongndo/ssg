@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/model.hpp"
@@ -15,6 +16,9 @@ namespace ssg::config {
 
 // $SSG_CONFIG, else $XDG_CONFIG_HOME/ssg/init.lua, else ~/.config/ssg/init.lua.
 std::string default_path();
+
+// examples/init.lua, embedded at build time.
+extern const std::string_view kStarterConfig;
 
 // What Lua reads through ssg.front(), ssg.apps(), ssg.windows(),
 // ssg.focused() and ssg.screens(): ssg's view when the call began.

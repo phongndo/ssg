@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 
+#include "daemon/daemon.hpp"
 #include "ipc/ipc.hpp"
 #include "proto/proto.hpp"
 
@@ -41,5 +42,16 @@ int run_bench(std::span<char*> args);
 // ssg replay <file> [--trace]: runs a recording (ssg daemon --record) through
 // the reducer and checks its invariants after every event.
 int run_replay(std::span<char*> args);
+
+// The options of `ssg daemon`, which `ssg service start` takes too, or prints
+// what is wrong with them as `command`'s and returns kUsage.
+std::expected<DaemonOptions, int> daemon_options(std::string_view command, std::span<char*> args);
+
+// service.cpp: ssg service start | stop | restart | status | log.
+int run_service(std::span<char*> args);
+// The launchd job that runs `program` as the daemon with `options`, as a
+// property list, or why one cannot be written.
+std::expected<std::string, std::string> service_plist(const std::string& program, const DaemonOptions& options,
+                                                      const std::string& log);
 
 }  // namespace ssg::cli

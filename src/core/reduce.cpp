@@ -1015,7 +1015,7 @@ class Reducer {
     const Capabilities& caps = s_.caps;
     if (!caps.accessibility) {
       out.emplace_back(
-          "Accessibility is not granted. Add ssg in System Settings > Privacy & Security > "
+          "Accessibility is not granted. Turn on ssg in System Settings > Privacy & Security > "
           "Accessibility; hotkeys need it.");
     }
     if (!caps.event_tap) {
