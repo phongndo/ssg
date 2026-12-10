@@ -79,6 +79,9 @@ sign() {
   security unlock-keychain -p "$password" "$work/ssg.keychain-db"
   security import "$work/ssg.p12" -k "$work/ssg.keychain-db" -P "${SSG_SIGNING_PASSWORD:-}" -T /usr/bin/codesign >/dev/null
   security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$work/ssg.keychain-db" >/dev/null 2>&1
+  # Before macOS 27, codesign finds a key only in the keychains on the search
+  # list, whatever --keychain says. Deleting the keychain takes it off again.
+  security list-keychains -d user | xargs security list-keychains -d user -s "$work/ssg.keychain-db"
   codesign "${flags[@]}" --keychain "$work/ssg.keychain-db" --sign "$(certificate)" "$app"
   codesign --verify --strict -R="$(requirement)" "$app"
 }
