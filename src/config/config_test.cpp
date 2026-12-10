@@ -1,10 +1,13 @@
 #include "config/config.hpp"
 
 #include <doctest/doctest.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <thread>
 
 using namespace ssg;
 
@@ -402,4 +405,20 @@ TEST_CASE("a config cannot load native code") {
   auto loaded = TempConfig("local f, err = package.loadlib('/usr/lib/libSystem.B.dylib', '*')\nassert(f, err)").load();
   REQUIRE_FALSE(loaded);
   CHECK(loaded.error().find("dynamic libraries not enabled") != std::string::npos);
+}
+
+TEST_CASE("a config loads from a non-seekable FIFO") {
+  auto fifo = std::filesystem::temp_directory_path() / std::format("ssg-config-fifo-{}.lua", getpid());
+  std::filesystem::remove(fifo);
+  REQUIRE(mkfifo(fifo.c_str(), 0600) == 0);
+  std::thread writer([&] {
+    std::ofstream out(fifo, std::ios::binary);
+    out << "ssg.bind(\"alt-a\", \"ping\")\n";
+  });
+  config::Runtime lua;
+  auto loaded = lua.load(fifo.string(), kWorld, std::chrono::milliseconds(500));
+  writer.join();
+  std::filesystem::remove(fifo);
+  REQUIRE_MESSAGE(loaded, loaded.error());
+  REQUIRE(loaded->bindings.size() == 1);
 }
