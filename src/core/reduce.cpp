@@ -241,9 +241,11 @@ std::optional<std::string> InvariantChecker::check(const State& s) {
     return violation_general(s);
   if (s.store.size() > kMaxStoreKeys || s.waits.size() > kMaxWaits || s.reloads.size() > kMaxPendingReloads)
     return violation_general(s);
-  // In debug builds (including fuzzing), verify the fast answer independently
-  // with the sorted lists, even when all the lookup tables were reused.
-  assert(!violation_general(s));
+#ifndef NDEBUG
+  // Cross-check against the sorted lists even when all lookup tables were reused.
+  const bool consistent = !violation_general(s);
+  assert(consistent && "the fast invariant check missed a violation");
+#endif
   return std::nullopt;
 }
 
