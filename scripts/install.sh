@@ -13,7 +13,10 @@
 set -eu
 
 repo="phongndo/ssg"
-version="${SSG_VERSION:-latest}"
+# release.sh pins both values in the installer attached to a release.
+pinned_version=latest
+pinned_sha256=
+version="${SSG_VERSION:-$pinned_version}"
 prefix="${SSG_PREFIX:-$HOME/.local}"
 home="$prefix/share/ssg"
 link="$prefix/bin/ssg"
@@ -57,8 +60,13 @@ main() {
 
   say "Installing ssg $version to $home"
   curl -fsSL --retry 3 "$base/$name.tar.gz" -o "$tmp/$name.tar.gz" || fail "could not download $name.tar.gz"
-  curl -fsSL --retry 3 "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" || fail "could not download SHA256SUMS"
-  expected="$(awk -v file="$name.tar.gz" '$2 == file { print $1 }' "$tmp/SHA256SUMS")"
+  if [ "$version" = "$pinned_version" ]; then
+    expected="$pinned_sha256"
+  else
+    # The source script and explicit requests for another version need its checksum.
+    curl -fsSL --retry 3 "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" || fail "could not download SHA256SUMS"
+    expected="$(awk -v file="$name.tar.gz" '$2 == file { print $1 }' "$tmp/SHA256SUMS")"
+  fi
   actual="$(shasum -a 256 "$tmp/$name.tar.gz" | awk '{ print $1 }')"
   if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
     fail "$name.tar.gz does not match its checksum"

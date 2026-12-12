@@ -9,27 +9,33 @@ each Desktop, and bind keys to Lua functions built from the same pieces.
 
 ## Install
 
-ssg needs macOS 14 or later, on Apple silicon or Intel. Every way below installs
-the same signed build from [Releases](https://github.com/phongndo/ssg/releases).
-
-| | |
-|---|---|
-| Homebrew | `brew install phongndo/tap/ssg` |
-| Script | `curl -fsSL https://github.com/phongndo/ssg/releases/latest/download/install.sh \| sh` |
-| Nix | `nix profile add github:phongndo/ssg` (Apple silicon) |
-
-The script checks the download, puts ssg in `~/.local/share/ssg` and links it
-from `~/.local/bin/ssg`. Then run:
+ssg needs macOS 14 or later, on Apple silicon or Intel. With Homebrew, install
+it and start it at login with two commands.
 
 ```sh
+brew install phongndo/tap/ssg
 ssg service start
 ```
 
-It runs ssg now and at login, and writes a starter config to
-`~/.config/ssg/init.lua` if you have none. Turn on ssg in the Accessibility
-settings it opens; the keys work as soon as you do. Try <kbd>alt</kbd>-<kbd>f</kbd>
-for Finder and <kbd>alt</kbd>-<kbd>q</kbd> to go back, then make
-[the config](#use) yours.
+Turn on **ssg** in the Accessibility settings that open. Press
+<kbd>Option</kbd>+<kbd>F</kbd> for Finder and <kbd>Option</kbd>+<kbd>Q</kbd>
+to switch back. The service runs now and at login. It creates
+[`~/.config/ssg/init.lua`](examples/init.lua) only if you have no config.
+Edit it and run `ssg reload` to change the shortcuts.
+
+### Without Homebrew
+
+The installer checks the archive's SHA-256 and signature, puts the same
+[signed build](https://github.com/phongndo/ssg/releases/latest) in
+`~/.local/share/ssg` and links it from `~/.local/bin/ssg`.
+
+```sh
+curl -fsSL https://github.com/phongndo/ssg/releases/latest/download/install.sh | sh
+"$HOME/.local/bin/ssg" service start
+```
+
+With Nix on Apple silicon, run `nix profile add github:phongndo/ssg`
+followed by `ssg service start`.
 
 ### Update and remove
 
@@ -72,7 +78,7 @@ Each release file has a [build provenance attestation](https://docs.github.com/e
 which ties it to this repository's release workflow:
 
 ```sh
-gh attestation verify ssg-v0.1.0-macos-universal.tar.gz --repo phongndo/ssg
+gh attestation verify ssg-v0.1.1-macos-universal.tar.gz --repo phongndo/ssg
 ```
 
 ssg is signed, but not notarized by Apple. The installs above are not affected; if

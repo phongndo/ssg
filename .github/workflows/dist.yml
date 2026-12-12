@@ -121,14 +121,21 @@ jobs:
 
       - name: Install script
         run: |
+          SSG_VERSION="$VERSION" sh scripts/install.sh # source script reads SHA256SUMS
+          rm dist/SHA256SUMS # the release script carries its own checksum
           sh dist/install.sh
-          sh dist/install.sh # again, as an update
           PATH="$HOME/.local/bin:$PATH" scripts/check-install "$VERSION" "$RELEASED"
           rm -r ~/.local/share/ssg ~/.local/bin/ssg
       - name: Install script, given a damaged archive
         run: |
           cp -R dist "$RUNNER_TEMP/damaged"
-          echo >> "$(echo "$RUNNER_TEMP"/damaged/*.tar.gz)"
+          # A replacement checksum beside the damaged file must not override the pinned one.
+          (
+            cd "$RUNNER_TEMP/damaged"
+            archive="ssg-v$VERSION-macos-universal.tar.gz"
+            echo >> "$archive"
+            shasum -a 256 "$archive" > SHA256SUMS
+          )
           if SSG_RELEASE_BASE_URL="file://$RUNNER_TEMP/damaged" sh dist/install.sh; then
             echo "::error::install.sh installed a damaged archive"
             exit 1

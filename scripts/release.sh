@@ -118,9 +118,11 @@ cmd_metadata() {
   url="${SSG_RELEASE_BASE_URL:-https://github.com/$repo/releases/download/v$(version)}/$(archive)"
   sum=$(shasum -a 256 "$dist/$(archive)" | cut -d ' ' -f 1)
   printf '%s  %s\n' "$sum" "$(archive)" >"$dist/SHA256SUMS"
-  # A release's copy of the script installs that release unless told otherwise.
-  sed "s/{SSG_VERSION:-latest}/{SSG_VERSION:-$(version)}/" "$root/scripts/install.sh" >"$dist/install.sh"
-  grep -qF "{SSG_VERSION:-$(version)}" "$dist/install.sh" || fail "could not pin install.sh to $(version)"
+  # The attested installer needs just one download for its own release.
+  sed -e "s/^pinned_version=latest$/pinned_version=$(version)/" -e "s/^pinned_sha256=$/pinned_sha256=$sum/" \
+    "$root/scripts/install.sh" >"$dist/install.sh"
+  grep -qxF "pinned_version=$(version)" "$dist/install.sh" || fail "could not pin install.sh to $(version)"
+  grep -qxF "pinned_sha256=$sum" "$dist/install.sh" || fail "could not pin the archive checksum"
   printf '{\n  "version": "%s",\n  "url": "%s",\n  "sha256": "%s"\n}\n' "$(version)" "$url" "$sum" \
     >"$root/nix/release.json"
   cat >"$dist/ssg.rb" <<RUBY
@@ -168,17 +170,30 @@ cmd_notes() {
 
 ## Install
 
+Use Homebrew on macOS ${macos%.0} or later, on Apple silicon or Intel.
+
 \`\`\`sh
 brew install phongndo/tap/ssg
-# or
-curl -fsSL https://github.com/$repo/releases/latest/download/install.sh | sh
-# or
-nix profile add github:$repo
+ssg service start
 \`\`\`
 
-Then run \`ssg service start\`. ssg needs macOS ${macos%.0} or later, on Apple silicon or Intel.
+Enable **ssg** in Accessibility settings. Press **Option-F** for Finder
+and **Option-Q** to switch back.
 
-The archive has a build provenance attestation, which ties it to this repository's release workflow:
+Without Homebrew, install and start this version directly.
+
+\`\`\`sh
+curl -fsSL https://github.com/$repo/releases/download/v$(version)/install.sh | sh
+"\$HOME/.local/bin/ssg" service start
+\`\`\`
+
+On Apple silicon, you can also run \`nix profile add github:$repo\`
+followed by \`ssg service start\`.
+
+**Upgrading?** Run \`brew upgrade ssg\`, rerun the installer, or update your
+Nix profile. Then run \`ssg service restart\` to use the new build.
+
+## Verify the archive
 
 \`\`\`sh
 gh attestation verify $(archive) --repo $repo
