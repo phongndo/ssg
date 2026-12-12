@@ -342,77 +342,78 @@ void write_response_result(JsonWriter& w, const Response& response) {
             w.string(r.findings[i]);
           }
           w.raw("]}");
-        } else if constexpr (std::is_same_v<T, Snapshot>) {
-          const State& st = r.state;
-          w.raw(R"({"version":)");
-          w.string(kVersion);
-          if (st.front) {
-            w.raw(R"(,"front":)");
-            w.integer(*st.front);
-          }
-          w.raw(R"(,"apps":[)");
-          for (std::size_t i = 0; i < st.apps.size(); ++i) {
-            if (i > 0) w.ch(',');
-            write_running_app(w, st.apps[i]);
-          }
-          w.raw(R"(],"windows":[)");
-          for (std::size_t i = 0; i < st.windows.size(); ++i) {
-            if (i > 0) w.ch(',');
-            write_window(w, st.windows[i]);
-          }
-          w.raw(R"(],"focused":{)");
-          bool first_f = true;
-          for (auto [pid, wid] : st.focused) {
-            if (!first_f) w.ch(',');
-            first_f = false;
-            w.ch('"');
-            w.integer(pid);
-            w.raw(R"(":)");
-            w.integer(wid);
-          }
-          w.raw(R"(},"screens":[)");
-          for (std::size_t i = 0; i < st.screens.size(); ++i) {
-            if (i > 0) w.ch(',');
-            write_screen(w, st.screens[i]);
-          }
-          w.raw(R"(],"bindings":[)");
-          for (std::size_t i = 0; i < st.bindings.size(); ++i) {
-            if (i > 0) w.ch(',');
-            const Binding& b = st.bindings[i];
-            w.raw(R"({"chord":)");
-            char chord_buf[32];
-            w.ascii_string(format_chord_into(b.chord, chord_buf));
-            if (const auto* cmd = std::get_if<Command>(&b.action)) {
-              w.raw(R"(,"method":)");
-              w.ascii_string(method_name(*cmd));
-              w.raw(R"(,"params":)");
-              write_command_params(w, *cmd);
-            } else {
-              w.raw(R"(,"method":"lua","params":null)");
-            }
-            w.raw(R"(,"source":)");
-            w.string(b.source);
-            w.ch('}');
-          }
-          w.raw(R"(],"config":)");
-          write_config_status(w, st.config);
-          w.raw(R"(,"caps":)");
-          write_capabilities(w, st.caps);
-          if (st.summon) {
-            w.raw(R"(,"summon":{"app":)");
-            w.string(st.summon->app.bundle_id);
-            w.raw(R"(,"phase":)");
-            w.string(phase_name(st.summon->phase));
-            w.ch('}');
-          }
-          w.raw(R"(,"waits":)");
-          w.integer(st.waits.size());
-          w.ch('}');
         } else {
           w.raw("null");
         }
       },
       response);
+}
+
+void write_state(JsonWriter& w, const State& st) {
+  w.raw(R"({"version":)");
+  w.string(kVersion);
+  if (st.front) {
+    w.raw(R"(,"front":)");
+    w.integer(*st.front);
+  }
+  w.raw(R"(,"apps":[)");
+  for (std::size_t i = 0; i < st.apps.size(); ++i) {
+    if (i > 0) w.ch(',');
+    write_running_app(w, st.apps[i]);
+  }
+  w.raw(R"(],"windows":[)");
+  for (std::size_t i = 0; i < st.windows.size(); ++i) {
+    if (i > 0) w.ch(',');
+    write_window(w, st.windows[i]);
+  }
+  w.raw(R"(],"focused":{)");
+  bool first_f = true;
+  for (auto [pid, wid] : st.focused) {
+    if (!first_f) w.ch(',');
+    first_f = false;
+    w.ch('"');
+    w.integer(pid);
+    w.raw(R"(":)");
+    w.integer(wid);
+  }
+  w.raw(R"(},"screens":[)");
+  for (std::size_t i = 0; i < st.screens.size(); ++i) {
+    if (i > 0) w.ch(',');
+    write_screen(w, st.screens[i]);
+  }
+  w.raw(R"(],"bindings":[)");
+  for (std::size_t i = 0; i < st.bindings.size(); ++i) {
+    if (i > 0) w.ch(',');
+    const Binding& b = st.bindings[i];
+    w.raw(R"({"chord":)");
+    char chord_buf[32];
+    w.ascii_string(format_chord_into(b.chord, chord_buf));
+    if (const auto* cmd = std::get_if<Command>(&b.action)) {
+      w.raw(R"(,"method":)");
+      w.ascii_string(method_name(*cmd));
+      w.raw(R"(,"params":)");
+      write_command_params(w, *cmd);
+    } else {
+      w.raw(R"(,"method":"lua","params":null)");
+    }
+    w.raw(R"(,"source":)");
+    w.string(b.source);
+    w.ch('}');
+  }
+  w.raw(R"(],"config":)");
+  write_config_status(w, st.config);
+  w.raw(R"(,"caps":)");
+  write_capabilities(w, st.caps);
+  if (st.summon) {
+    w.raw(R"(,"summon":{"app":)");
+    w.string(st.summon->app.bundle_id);
+    w.raw(R"(,"phase":)");
+    w.string(phase_name(st.summon->phase));
+    w.ch('}');
+  }
+  w.raw(R"(,"waits":)");
+  w.integer(st.waits.size());
+  w.ch('}');
 }
 
 // glaze takes extra options as members of a struct derived from glz::opts.
@@ -1146,20 +1147,14 @@ std::string params_json(const Command& command) {
   return w.take();
 }
 
-std::string reply_line(std::string_view id, const Response& response) {
-  if (auto* failure = std::get_if<Failure>(&response)) {
-    return error_line(id, kCommandFailed, failure->message, failure->code);
-  }
-  std::size_t hint = 128;
-  if (const auto* snap = std::get_if<Snapshot>(&response)) {
-    const State& st = snap->state;
-    hint = 512 + st.apps.size() * 96 + st.windows.size() * 192 + st.bindings.size() * 96;
-  }
+namespace {
+
+std::string result_line(std::string_view id, std::size_t hint, auto write_result) {
   JsonWriter w(hint);
   w.raw(R"({"jsonrpc":"2.0","id":)");
   w.raw_checked(id);
   w.raw(R"(,"result":)");
-  write_response_result(w, response);
+  write_result(w);
   w.ch('}');
   // JSON must be UTF-8; a path or name from the system need not be.
   bool fix = w.has_invalid_utf8();
@@ -1167,6 +1162,20 @@ std::string reply_line(std::string_view id, const Response& response) {
   if (fix) [[unlikely]]
     ensure_valid_utf8(out);
   return out;
+}
+
+}  // namespace
+
+std::string reply_line(std::string_view id, const Response& response) {
+  if (auto* failure = std::get_if<Failure>(&response)) {
+    return error_line(id, kCommandFailed, failure->message, failure->code);
+  }
+  return result_line(id, 128, [&](JsonWriter& w) { write_response_result(w, response); });
+}
+
+std::string state_line(std::string_view id, const State& st) {
+  std::size_t hint = 512 + st.apps.size() * 96 + st.windows.size() * 192 + st.bindings.size() * 96;
+  return result_line(id, hint, [&](JsonWriter& w) { write_state(w, st); });
 }
 
 std::string error_line(std::string_view id, int code, std::string_view message, std::string_view data_code) {

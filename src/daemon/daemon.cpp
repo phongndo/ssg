@@ -261,6 +261,11 @@ class Daemon {
     server_->send(e.to.client, proto::reply_line(e.to.id, e.response));
   }
 
+  void perform(const ReplyState& e) {
+    if (e.to.id.empty()) return;
+    server_->send(e.to.client, proto::state_line(e.to.id, state_));
+  }
+
   void perform(const Log& e) { platform::log(e.level, e.message); }
 
   bool start_recording() {

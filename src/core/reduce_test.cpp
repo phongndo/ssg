@@ -120,6 +120,16 @@ TEST_CASE("summoning the front app answers at once") {
   CHECK(h.all<Activate>().empty());
 }
 
+TEST_CASE("a state request has just one synchronous reply, addressed to the caller") {
+  Harness h;
+  h.request(QueryState{}, R"("query")");
+  REQUIRE(h.effects.size() == 1);
+  CHECK(h.only<ReplyState>().to == ReplyTo{1, R"("query")"});
+  CHECK(kEffectNames[h.effects.front().index()] == "Reply");
+  h.feed(ScriptCommand{QueryState{}, h.now});
+  CHECK(h.effects.empty());
+}
+
 TEST_CASE("a summon that times out falls back to SkyLight, then fails") {
   Harness h;
   h.request(Summon{kSlack.bundle_id, ""});
@@ -896,6 +906,7 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
       CHECK_MESSAGE(!broken, "seed ", seed, ": ", broken.value_or(""));
       for (const auto& effect : effects) {
         if (auto* r = std::get_if<Reply>(&effect)) ++replies[r->to.id];
+        if (auto* r = std::get_if<ReplyState>(&effect)) ++replies[r->to.id];
         if (auto* d = std::get_if<StartDeadline>(&effect)) deadlines[d->id] = d->at;
         if (auto* m = std::get_if<MoveWindow>(&effect)) moves.push_back(*m);
         if (auto* r = std::get_if<RaiseWindow>(&effect)) raises.push_back(*r);
@@ -1014,7 +1025,8 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
                                 WindowFocus{some_window},
                                 WindowFrame{some_window, coord(), coord(), 1 + coord(), 1 + coord()},
                                 WindowFrame{some_window, coord(), coord(), 1 + coord(), 1 + coord()},
-                                StoreSet{std::to_string(pick(80)), pick(4) == 0 ? "" : "v"}};
+                                StoreSet{std::to_string(pick(80)), pick(4) == 0 ? "" : "v"},
+                                QueryState{}};
           apply(RequestReceived{{1, id}, commands[pick(std::size(commands))], now});
         }
       }

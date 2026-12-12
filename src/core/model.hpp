@@ -350,16 +350,13 @@ struct Reloaded {
 struct Stored {
   std::string key;
 };
-struct Snapshot {
-  State state;
-};
 struct DoctorReport {
   Capabilities caps;
   ConfigStatus config;
   std::vector<std::string> findings;  // empty when nothing needs attention
 };
 
-using Response = std::variant<Pong, Failure, Summoned, Fronted, Framed, Reloaded, Snapshot, DoctorReport, Stored>;
+using Response = std::variant<Pong, Failure, Summoned, Fronted, Framed, Reloaded, DoctorReport, Stored>;
 
 // ---------------------------------------------------------------------------
 // Events: facts the platform reports.
@@ -569,6 +566,11 @@ struct Reply {
   ReplyTo to;
   Response response;
 };
+// A state request's only effect. Serialize this step's state on the main
+// thread before the next event. Only the resulting string leaves the thread.
+struct ReplyState {
+  ReplyTo to;
+};
 struct Log {
   enum class Level { Info, Error };
   Level level = Level::Info;
@@ -576,11 +578,11 @@ struct Log {
 };
 
 using Effect = std::variant<Activate, Reopen, ForceFront, Launch, MoveWindow, RaiseWindow, WatchWindows, UnwatchWindows,
-                            StartDeadline, LoadConfig, CallLua, Reply, Log>;
+                            StartDeadline, LoadConfig, CallLua, Reply, Log, ReplyState>;
 
-// Each effect type's name, in the variant's order: for traces.
+// Trace names in variant order. Both kinds of reply count as "Reply".
 inline constexpr std::array<std::string_view, std::variant_size_v<Effect>> kEffectNames = {
     "Activate",       "Reopen",        "ForceFront", "Launch",  "MoveWindow", "RaiseWindow", "WatchWindows",
-    "UnwatchWindows", "StartDeadline", "LoadConfig", "CallLua", "Reply",      "Log"};
+    "UnwatchWindows", "StartDeadline", "LoadConfig", "CallLua", "Reply",      "Log",         "Reply"};
 
 }  // namespace ssg

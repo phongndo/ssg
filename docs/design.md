@@ -337,6 +337,10 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
   scripts to branch on.
 - **Requests that wait reply when they finish.** `summon` replies once the app
   is in front, and `wait.front` once a given app is.
+- **A state reply describes a single step.** Its only effect, `ReplyState`,
+  writes the public fields directly to JSON on the main thread before the
+  next event. Only the resulting string goes to the socket thread. Traces
+  count it as a `Reply`.
 
 ## Testing
 

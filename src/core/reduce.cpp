@@ -739,7 +739,7 @@ class Reducer {
   void command(const Ping&, const std::optional<ReplyTo>& from) { reply(from, Pong{std::string(kVersion)}); }
 
   void command(const QueryState&, const std::optional<ReplyTo>& from) {
-    if (from) reply(from, Snapshot{s_});
+    if (from) fx_.push_back(ReplyState{*from});
   }
 
   void command(const Reload&, const std::optional<ReplyTo>& from) {

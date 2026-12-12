@@ -40,6 +40,7 @@ struct Run {
     if (auto broken = invariants.check(state)) fail("invariant: " + *broken);
     for (const auto& effect : effects) {
       if (auto* r = std::get_if<Reply>(&effect)) ++replies[r->to.id];
+      if (auto* r = std::get_if<ReplyState>(&effect)) ++replies[r->to.id];
       if (auto* d = std::get_if<StartDeadline>(&effect)) deadlines[d->id] = d->at;
       if (auto* m = std::get_if<MoveWindow>(&effect)) moves.push_back(*m);
       if (auto* r = std::get_if<RaiseWindow>(&effect)) raises.push_back(*r);

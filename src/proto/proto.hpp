@@ -63,6 +63,7 @@ std::string params_json(const Command& command);
 
 // The JSON-RPC line (without the newline) answering request `id`.
 std::string reply_line(std::string_view id, const Response& response);
+std::string state_line(std::string_view id, const State& state);
 std::string error_line(std::string_view id, int code, std::string_view message, std::string_view data_code = {});
 
 std::string request_line(std::uint64_t id, std::string_view method, std::string_view params);

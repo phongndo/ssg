@@ -79,7 +79,7 @@ TEST_CASE("the state snapshot lists bindings with their parameters") {
   state.front = 5;
   state.bindings = {{*parse_chord("alt-o"), Summon{"md.obsidian", ""}, "init.lua:2"},
                     {*parse_chord("alt-m"), LuaFunction{1, 1}, "init.lua:3"}};
-  auto reply = parse_reply(reply_line("1", Snapshot{state}));
+  auto reply = parse_reply(state_line("1", state));
   REQUIRE(reply);
   CHECK(reply->result.find(
             R"("chord":"alt-o","method":"summon","params":{"app":"md.obsidian","path":"","launch":true})") !=
@@ -93,9 +93,17 @@ TEST_CASE("the state snapshot lists windows, focused windows and screens") {
   State state;
   state.apps = {{5, {"md.obsidian", ""}}};
   state.windows = {{9, 5, "notes", {10, 44, 800, 600}, true, false, false}};
+  state.store["private-key"] = "private-value";
+  state.reloads.push_back(ReplyTo{42, R"("other-request")"});
   state.focused = {{5, 9}};
   state.screens = {{1, "Built-in", {0, 0, 1728, 1117}, {0, 33, 1728, 1084}}};
-  auto reply = parse_reply(reply_line("1", Snapshot{state}));
+  auto line = state_line(R"("query")", state);
+  state.windows.front().title = "changed";
+  CHECK(line.starts_with(R"({"jsonrpc":"2.0","id":"query","result":)"));
+  CHECK_FALSE(line.contains("private-key"));
+  CHECK_FALSE(line.contains("private-value"));
+  CHECK_FALSE(line.contains("other-request"));
+  auto reply = parse_reply(line);
   REQUIRE(reply);
   CHECK(reply->result.find(
             R"("windows":[{"id":9,"pid":5,"title":"notes","frame":{"x":10,"y":44,"w":800,"h":600},"standard":true,)"
