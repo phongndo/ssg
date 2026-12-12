@@ -380,6 +380,25 @@ TEST_CASE("window.frame: the latest target wins, and each request is answered on
   CHECK(h.only<Reply>().to.id == "c");
 }
 
+TEST_CASE("an inconsistent frame acknowledgement cannot replace a different window or its home") {
+  for (auto wrong : {window(30, 20), window(20, 30)}) {
+    Harness h;
+    wrong.frame = {10, 20, 300, 400};
+    auto before = h.state.windows;
+    auto homes = h.state.homes;
+    h.request(WindowFrame{20, 10, 20, 300, 400});
+    auto move = h.only<MoveWindow>();
+    h.feed(WindowFramed{20, move.seq, wrong, "", h.now});
+    CHECK(h.state.windows == before);
+    CHECK(h.state.homes == homes);
+    CHECK_FALSE(violation(h.state));
+    CHECK(h.state.framing.empty());
+    CHECK(h.reply<Failure>().code == "frame_failed");
+    h.feed(DeadlineFired{move.seq, h.now});
+    CHECK(h.effects.empty());
+  }
+}
+
 TEST_CASE("window.frame fails cleanly: unknown, minimized, closed, quit, refused, hung") {
   Harness h;
   h.request(WindowFrame{99, 0, 0, 10, 10});
@@ -433,6 +452,9 @@ TEST_CASE("window.focus reports a failed or hung raise, a closed window, and sup
   Harness h;
   h.request(WindowFocus{20});
   auto raise = h.only<RaiseWindow>();
+  h.feed(WindowRaised{30, raise.seq, "", h.now});
+  CHECK(h.effects.empty());
+  REQUIRE(h.state.focusing);
   h.feed(WindowRaised{20, raise.seq, "the app refused (AXError -25204)", h.now});
   CHECK(h.reply<Failure>().code == "raise_failed");
 

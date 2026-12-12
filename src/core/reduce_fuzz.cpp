@@ -126,7 +126,11 @@ struct Run {
         MoveWindow m = moves[at];
         moves.erase(moves.begin() + static_cast<std::ptrdiff_t>(at));
         std::optional<Window> settled;
-        if (in.ConsumeBool()) settled = Window{m.id, m.pid, "", rect()};
+        if (in.ConsumeBool()) {
+          settled = Window{m.id, m.pid, "", rect()};
+          if (in.ConsumeIntegralInRange(0, 7) == 0) settled->id = id();
+          if (in.ConsumeIntegralInRange(0, 7) == 0) settled->pid = pid();
+        }
         apply(WindowFramed{m.id, m.seq, settled, in.ConsumeBool() ? "" : "refused", now});
         break;
       }
@@ -135,6 +139,7 @@ struct Run {
         auto at = in.ConsumeIntegralInRange<std::size_t>(0, raises.size() - 1);
         RaiseWindow r = raises[at];
         raises.erase(raises.begin() + static_cast<std::ptrdiff_t>(at));
+        if (in.ConsumeIntegralInRange(0, 7) == 0) r.id = id();
         apply(WindowRaised{r.id, r.seq, in.ConsumeBool() ? "" : "refused", now});
         break;
       }

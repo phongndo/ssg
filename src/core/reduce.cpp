@@ -595,23 +595,25 @@ class Reducer {
   }
 
   void operator()(const WindowFramed& e) {
-    if (e.window) {
-      if (Window* w = find_window(e.id); w && w->pid == e.window->pid) *w = *e.window;
-    }
+    // A read after a set can only update that window, owned by that app.
+    // A mismatched read cannot establish a new home, even with a valid seq.
+    Window* w = e.window && e.window->id == e.id ? find_window(e.id) : nullptr;
+    bool matched = w && w->pid == e.window->pid;
+    if (matched) *w = *e.window;
     auto it = s_.framing.find(e.id);
     if (it == s_.framing.end() || it->second.seq != e.seq) return;  // replaced or already resolved
     if (!e.error.empty()) {
       end_frame(e.id, Failure{"frame_failed", std::format("window {}: {}", e.id, e.error)});
-    } else if (e.window) {
-      s_.homes[e.id] = e.window->frame;
-      end_frame(e.id, Framed{e.id, e.window->frame, "set", to_ms(at_ - it->second.started)});
+    } else if (matched) {
+      s_.homes[e.id] = w->frame;
+      end_frame(e.id, Framed{e.id, w->frame, "set", to_ms(at_ - it->second.started)});
     } else {
       end_frame(e.id, Failure{"frame_failed", std::format("window {} could not be read after the set", e.id)});
     }
   }
 
   void operator()(const WindowRaised& e) {
-    if (!s_.focusing || s_.focusing->seq != e.seq) return;  // replaced or already resolved
+    if (!s_.focusing || s_.focusing->seq != e.seq || s_.focusing->id != e.id) return;
     PendingFocus p = *std::exchange(s_.focusing, std::nullopt);
     const Window* w = find_window(p.id);
     const RunningApp* app = w ? find_pid(w->pid) : nullptr;
