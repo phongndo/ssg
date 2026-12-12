@@ -249,10 +249,37 @@ with event sequences and checks its invariants after every step.
 
 Builds on Linux produce the client and run every test. The daemon is macOS only.
 
+### Measuring performance
+
+Run the in-process benchmark in a release build. It uses synthetic desktops
+and the example Lua config. It never connects to the daemon or moves real windows.
+
+```sh
+cmake --preset release
+cmake --build --preset release --target ssg_benchmark
+build/release/ssg_benchmark
+```
+
+Each row gives the workload, median nanoseconds per operation over nine
+batches after warmup, and a count of effects, commands or bytes. Listings
+produce no effects and end where they started, so their count includes 100
+intermediate states checked before timing. Each check verifies the app's
+window order and which windows are on another Desktop.
+
+Lower times are better. Compare repeated runs on the same machine with
+matching counts. For an overall speedup, take the geometric mean of the
+eight ratios of old to new median times.
+
+The event streams have 36 and 400 windows. The other rows measure an app
+listing, a state reply, a JSON-RPC round trip in memory, a mark or jump key,
+a tiling key and a replayed event. Each event includes the invariant check.
+Socket and macOS Accessibility latency are outside these timings.
+
 ### Layout
 
 ```
 include/ssg/ssg.hpp   libssg's interface: ssg::run, all the binary calls
+bench/                in-process performance workloads
 src/main.cpp          the binary: hands its arguments to libssg
 src/core/             state, events, effects and the pure reducer (no OS calls)
 src/proto/            JSON-RPC: requests to commands, results to JSON

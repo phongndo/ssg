@@ -78,3 +78,10 @@ endif()
 
 add_subdirectory(third_party)
 add_subdirectory(src)
+
+# A developer benchmark, separate from ssg bench (which switches real apps).
+if(SSG_TESTS)
+  add_executable(ssg_benchmark EXCLUDE_FROM_ALL bench/benchmark.cpp)
+  target_link_libraries(ssg_benchmark PRIVATE ssg_config ssg_proto ssg_record ssg_options)
+  target_compile_definitions(ssg_benchmark PRIVATE SSG_EXAMPLE_CONFIG="${PROJECT_SOURCE_DIR}/examples/init.lua")
+endif()
