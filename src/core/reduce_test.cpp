@@ -863,6 +863,7 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
     auto pick = [&](std::size_t n) { return std::uniform_int_distribution<std::size_t>(0, n - 1)(rng); };
 
     State state;
+    InvariantChecker invariants;
     Time now{0};
     std::map<std::string, int> replies;
     std::set<std::string> requests;
@@ -874,9 +875,10 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
     int next_id = 0;
 
     auto apply = [&](this auto& self, const Event& event) -> void {
-      auto step = reduce(std::move(state), event);
-      state = std::move(step.state);
-      for (const auto& effect : step.effects) {
+      auto effects = reduce_in_place(state, event);
+      auto broken = invariants.check(state);
+      CHECK_MESSAGE(!broken, "seed ", seed, ": ", broken.value_or(""));
+      for (const auto& effect : effects) {
         if (auto* r = std::get_if<Reply>(&effect)) ++replies[r->to.id];
         if (auto* d = std::get_if<StartDeadline>(&effect)) deadlines[d->id] = d->at;
         if (auto* m = std::get_if<MoveWindow>(&effect)) moves.push_back(*m);
@@ -893,9 +895,6 @@ TEST_CASE("property: every request is answered exactly once and state stays cons
                             now});
         }
       }
-
-      auto broken = violation(state);
-      CHECK_MESSAGE(!broken, "seed ", seed, ": ", broken.value_or(""));
     };
     // Window ids are drawn from a small range so that apps collide.
     auto random_windows = [&](Pid pid) {
@@ -1120,4 +1119,134 @@ TEST_CASE("an app that reports no focused window loses its focused entry") {
   CHECK(h.state.focused.at(20) == 20);
   h.feed(WindowFocused{20, 0, h.now});
   CHECK_FALSE(h.state.focused.contains(20));
+}
+
+TEST_CASE("the invariant checker catches broken ownership and membership across desktop sizes") {
+  for (WindowId count : {128u, 129u, 256u, 257u, 512u, 513u}) {
+    CAPTURE(count);
+    State s;
+    for (WindowId id = 1; id <= count; ++id) {
+      auto pid = static_cast<Pid>(1 + (id - 1) / 4);
+      if ((id - 1) % 4 == 0) s.apps.push_back({pid, kRex});
+      s.windows.push_back(window(id, pid));
+      s.homes[id] = {};
+      s.focused[pid] = id;
+    }
+    s.front = s.apps.front().pid;
+    CHECK_FALSE(violation(s));
+    std::swap(s.windows[0], s.windows[4]);
+    CHECK(violation(s));
+    std::swap(s.windows[0], s.windows[4]);
+    std::ranges::reverse(s.windows);
+    CHECK_FALSE(violation(s));
+    auto last = s.windows.front();
+    s.windows.front().pid = -1;
+    CHECK(violation(s));
+    s.windows.front() = s.windows.back();
+    CHECK(violation(s));
+    s.windows.front() = last;
+    s.focused[last.pid] = 1;
+    CHECK(violation(s));
+    s.focused[last.pid] = last.id;
+    s.elsewhere[last.id] = last;
+    CHECK(violation(s));
+    s.windows.erase(s.windows.begin());
+    s.focused.erase(last.pid);
+    CHECK_FALSE(violation(s));
+    s.framing[last.id] = {};
+    CHECK(violation(s));
+    s.framing.clear();
+    s.homes.erase(last.id);
+    CHECK(violation(s));
+    s.homes[last.id + 1] = {};
+    CHECK(violation(s));
+    s.homes.erase(last.id + 1);
+    s.homes[last.id] = {};
+    CHECK_FALSE(violation(s));
+    s.apps.back().pid = *s.front;
+    CHECK(violation(s));
+  }
+}
+
+TEST_CASE("zero ids never alias an empty invariant checker slot") {
+  State s;
+  s.apps = {{0, kRex}};
+  s.windows = {window(0, 0)};
+  s.focused[0] = 0;
+  s.homes[0] = {};
+  CHECK_FALSE(violation(s));
+  s.windows.push_back(window(0, 0));
+  CHECK(violation(s));
+  s.windows.clear();
+  s.homes.clear();
+  CHECK(violation(s));
+  s.focused.clear();
+  s.apps.clear();
+  s.reloads.resize(kMaxPendingReloads + 1);
+  CHECK(violation(s));
+}
+
+TEST_CASE("the stream checker verifies every key even when collection sizes stay the same") {
+  Harness h;
+  InvariantChecker checker;
+  State s = h.state;
+  auto check = [&](bool valid) {
+    auto failure = checker.check(s);
+    CHECK(failure == violation(s));
+    CHECK(failure.has_value() == !valid);
+  };
+  check(true);
+  check(true);
+  s.windows[0].pid = 900;
+  check(false);
+  s = h.state;
+  check(true);
+  s.homes.erase(10);
+  s.homes[99] = {};
+  check(false);
+  // An accidental key mutation leaves every id in the window index but
+  // duplicates one home and drops another.
+  s = h.state;
+  check(true);
+  s.homes.begin()->first = 20;
+  check(false);
+  s.elsewhere[30] = s.windows.back();
+  s.windows.pop_back();
+  check(false);
+  s = h.state;
+  check(true);
+  s.windows[0].id = 20;
+  check(false);
+  s = h.state;
+  check(true);
+  s.apps[1].pid = 10;
+  check(false);
+  s = h.state;
+  check(true);
+  s.focused[10] = 20;
+  check(false);
+  s = h.state;
+  s.framing[99] = {};
+  check(false);
+  s = h.state;
+  s.dragged.insert(99);
+  check(false);
+  s = h.state;
+  s.focusing = PendingFocus{99, std::nullopt};
+  check(false);
+  s = h.state;
+  s.unlisted.insert(99);
+  check(false);
+  s = h.state;
+  s.front = 20;
+  check(false);
+  s = h.state;
+  s.elsewhere[10] = s.windows.front();
+  check(false);
+  s.windows.erase(s.windows.begin());
+  check(true);
+  s.elsewhere.at(10).pid = 99;
+  check(false);
+  s = h.state;
+  check(true);
 }

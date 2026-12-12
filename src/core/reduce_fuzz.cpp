@@ -33,11 +33,12 @@ struct Run {
   std::map<std::uint64_t, Time> deadlines;
   std::vector<MoveWindow> moves;
   std::vector<RaiseWindow> raises;
+  InvariantChecker invariants;
 
   void apply(const Event& event) {
-    auto step = reduce(std::move(state), event);
-    state = std::move(step.state);
-    for (const auto& effect : step.effects) {
+    auto effects = reduce_in_place(state, event);
+    if (auto broken = invariants.check(state)) fail("invariant: " + *broken);
+    for (const auto& effect : effects) {
       if (auto* r = std::get_if<Reply>(&effect)) ++replies[r->to.id];
       if (auto* d = std::get_if<StartDeadline>(&effect)) deadlines[d->id] = d->at;
       if (auto* m = std::get_if<MoveWindow>(&effect)) moves.push_back(*m);
@@ -52,7 +53,6 @@ struct Run {
                            now});
       }
     }
-    if (auto broken = violation(state)) fail("invariant: " + *broken);
   }
 
   Pid pid() {

@@ -1,8 +1,11 @@
 #include "core/reduce.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cassert>
 #include <cmath>
 #include <format>
+#include <iterator>
 #include <ranges>
 #include <type_traits>
 #include <utility>
@@ -32,7 +35,9 @@ struct WinPid {
   Pid pid;
 };
 
-std::optional<std::string> violation_large(const State& s) {
+std::optional<std::string> violation_general(const State& s) {
+  if (s.reloads.size() > kMaxPendingReloads)
+    return std::format("{} reloads, more than {}", s.reloads.size(), kMaxPendingReloads);
   std::vector<Pid> pids;
   pids.reserve(s.apps.size());
   for (const auto& a : s.apps) pids.push_back(a.pid);
@@ -48,8 +53,17 @@ std::optional<std::string> violation_large(const State& s) {
 
   std::vector<WinPid> wins;
   wins.reserve(s.windows.size());
+  std::vector<bool> grouped(pids.size());
   for (const auto& w : s.windows) {
-    if (!has_pid(w.pid)) return std::format("window {} belongs to app {}, which is not running", w.id, w.pid);
+    if (wins.empty() || w.pid != wins.back().pid) {
+      auto it = std::ranges::lower_bound(pids, w.pid);
+      if (it == pids.end() || *it != w.pid) {
+        return std::format("window {} belongs to app {}, which is not running", w.id, w.pid);
+      }
+      auto index = static_cast<std::size_t>(it - pids.begin());
+      if (grouped[index]) return std::format("the windows of app {} are not grouped", w.pid);
+      grouped[index] = true;
+    }
     wins.push_back({w.id, w.pid});
   }
   std::ranges::sort(wins, {}, &WinPid::id);
@@ -81,6 +95,8 @@ std::optional<std::string> violation_large(const State& s) {
                     : std::format("window {} elsewhere has no home", expected);
     }
     if (hi->first < expected) return std::format("window {} has a home but is gone", hi->first);
+    if (hi != s.homes.begin() && std::prev(hi)->first >= hi->first)
+      return std::format("window homes are repeated or out of order at {}", hi->first);
     ++hi;
     if (pick_w) {
       ++wi;
@@ -113,148 +129,127 @@ std::optional<std::string> violation_large(const State& s) {
   return std::nullopt;
 }
 
-template <std::size_t PidBits, std::size_t WinBits>
-std::optional<std::string> violation_fast(const State& s) {
-  constexpr std::size_t kPidCap = std::size_t{1} << PidBits;
-  constexpr std::size_t kWinCap = std::size_t{1} << WinBits;
+}  // namespace
 
-  auto hash32 = [](std::uint32_t x, std::size_t bits) noexcept -> std::size_t {
-    return static_cast<std::size_t>((x * 2654435761u) >> (32u - bits));
-  };
+InvariantChecker::App& InvariantChecker::app(Pid pid) {
+  std::size_t i = (static_cast<std::uint32_t>(pid) * 2654435761u) >> app_shift_;
+  while (apps_[i].pid != 0 && apps_[i].pid != pid) i = (i + 1) & ((std::size_t{1} << (32 - app_shift_)) - 1);
+  return apps_[i];
+}
 
-  std::array<Pid, kPidCap> pid_slots{};
-  bool saw_zero_pid = false;
-  for (const auto& a : s.apps) {
-    if (a.pid == 0) [[unlikely]] {
-      if (saw_zero_pid) return std::format("app {} is listed twice", a.pid);
-      saw_zero_pid = true;
-      continue;
-    }
-    std::size_t idx = hash32(static_cast<std::uint32_t>(a.pid), PidBits);
-    while (pid_slots[idx] != 0) {
-      if (pid_slots[idx] == a.pid) return std::format("app {} is listed twice", a.pid);
-      idx = (idx + 1) & (kPidCap - 1);
-    }
-    pid_slots[idx] = a.pid;
-  }
-  auto has_pid = [&](Pid pid) noexcept -> bool {
-    if (pid == 0) [[unlikely]]
-      return saw_zero_pid;
-    std::size_t idx = hash32(static_cast<std::uint32_t>(pid), PidBits);
-    while (pid_slots[idx] != 0) {
-      if (pid_slots[idx] == pid) return true;
-      idx = (idx + 1) & (kPidCap - 1);
-    }
+InvariantChecker::Owner& InvariantChecker::window(WindowId id) {
+  std::size_t i = (id * 2654435761u) >> win_shift_;
+  while (windows_[i].id != 0 && windows_[i].id != id) i = (i + 1) & ((std::size_t{1} << (32 - win_shift_)) - 1);
+  return windows_[i];
+}
+
+bool InvariantChecker::matches(const State& s) const {
+  if (!valid_ || app_count_ != s.apps.size() || window_count_ != s.windows.size() || !s.elsewhere.empty() ||
+      window_count_ != s.homes.size())
     return false;
-  };
+  for (std::size_t i = 0; i < app_count_; ++i) {
+    if (s.apps[i].pid != pids_[i]) return false;
+  }
+  for (std::size_t i = 0; i < window_count_; ++i) {
+    const auto& w = s.windows[i];
+    if (w.pid != owners_[i].pid || w.id != owners_[i].id || s.homes.data()[i].first != homes_[i]) return false;
+  }
+  return true;
+}
 
-  if (s.front && has_pid(*s.front) && s.apps.front().pid != *s.front) {
-    return std::format("the front app {} does not lead the recency order", *s.front);
+bool InvariantChecker::index(const State& s) {
+  valid_ = false;
+  if (s.apps.size() > kApps || s.windows.size() > kWindows || s.homes.size() != s.windows.size() + s.elsewhere.size())
+    return false;
+  // At most half full so every search can find an empty slot.
+  auto app_slots = 2 * std::bit_ceil(s.apps.size());
+  app_shift_ = 32u - std::countr_zero(app_slots);
+  std::fill_n(apps_.begin(), app_slots, App{});
+  for (std::size_t i = 0; i < s.apps.size(); ++i) {
+    Pid pid = s.apps[i].pid;
+    auto& entry = app(pid);
+    if (!pid || entry.pid) return false;
+    entry.pid = pid;
+    pids_[i] = pid;
   }
 
-  std::array<WinPid, kWinCap> win_slots{};
-  bool saw_zero_win = false;
-  WinPid zero_win{};
-
-  const bool can_lockstep = s.elsewhere.empty() && s.homes.size() == s.windows.size();
-  const auto* homes_ptr = s.homes.data();
-  bool lockstep = can_lockstep;
-  bool have_last_pid = false;
-  Pid last_pid = 0;
-
+  auto win_slots = 2 * std::bit_ceil(s.windows.size());
+  win_shift_ = 32u - std::countr_zero(win_slots);
+  std::fill_n(windows_.begin(), win_slots, Owner{});
+  Pid last = 0;
   for (std::size_t i = 0; i < s.windows.size(); ++i) {
     const auto& w = s.windows[i];
-    if (!have_last_pid || w.pid != last_pid) {
-      if (!has_pid(w.pid)) return std::format("window {} belongs to app {}, which is not running", w.id, w.pid);
-      last_pid = w.pid;
-      have_last_pid = true;
+    if (last != w.pid) {
+      auto& a = app(w.pid);
+      if (!a.pid || a.grouped) return false;
+      a.grouped = true;
+      last = w.pid;
     }
-    if (lockstep) lockstep = (homes_ptr[i].first == w.id);
-    if (w.id == 0) [[unlikely]] {
-      if (saw_zero_win) return std::format("window {} is listed twice", w.id);
-      saw_zero_win = true;
-      zero_win = {0, w.pid};
-      continue;
-    }
-    std::size_t idx = hash32(w.id, WinBits);
-    while (win_slots[idx].id != 0) {
-      if (win_slots[idx].id == w.id) return std::format("window {} is listed twice", w.id);
-      idx = (idx + 1) & (kWinCap - 1);
-    }
-    win_slots[idx] = {w.id, w.pid};
-  }
-  auto find_win = [&](WindowId id) noexcept -> const WinPid* {
-    if (id == 0) [[unlikely]]
-      return saw_zero_win ? &zero_win : nullptr;
-    std::size_t idx = hash32(id, WinBits);
-    while (win_slots[idx].id != 0) {
-      if (win_slots[idx].id == id) return &win_slots[idx];
-      idx = (idx + 1) & (kWinCap - 1);
-    }
-    return nullptr;
-  };
-
-  if (!lockstep) {
-    for (const auto& [id, w] : s.elsewhere) {
-      if (w.id != id) return std::format("window {} is kept elsewhere under id {}", w.id, id);
-      if (find_win(id)) return std::format("window {} is both on screen and elsewhere", id);
-      if (!has_pid(w.pid)) return std::format("window {} elsewhere belongs to app {}, which is not running", id, w.pid);
-    }
-
-    // Exact set equality: s.homes keys == disjoint union (s.windows U s.elsewhere).
-    std::size_t matched_wins = 0;
-    std::size_t matched_elsewhere = 0;
-    for (const auto& [id, home] : s.homes) {
-      if (find_win(id)) {
-        ++matched_wins;
-      } else if (!s.elsewhere.empty() && s.elsewhere.contains(id)) {
-        ++matched_elsewhere;
-      } else {
-        return std::format("window {} has a home but is gone", id);
-      }
-    }
-    if (matched_elsewhere != s.elsewhere.size()) {
-      for (const auto& [id, w] : s.elsewhere) {
-        if (!s.homes.contains(id)) return std::format("window {} elsewhere has no home", id);
-      }
-    }
-    if (matched_wins != s.windows.size()) {
-      for (const auto& w : s.windows) {
-        if (!s.homes.contains(w.id)) return std::format("window {} has no home", w.id);
-      }
-    }
+    auto& entry = window(w.id);
+    if (!w.pid || !w.id || entry.id) return false;
+    owners_[i] = entry = {w.id, w.pid};
   }
 
+  // Strict key order, equal counts and membership in the disjoint union
+  // prove every window has exactly one home. Zero ids use the general check.
+  WindowId previous = 0;
+  if (s.elsewhere.empty()) {
+    for (std::size_t i = 0; i < s.homes.size(); ++i) {
+      WindowId id = s.homes.data()[i].first;
+      if (id <= previous || !window(id).id) return false;
+      previous = id;
+      homes_[i] = id;
+    }
+    app_count_ = s.apps.size();
+    window_count_ = s.windows.size();
+    valid_ = true;
+  } else {
+    auto away = s.elsewhere.begin();
+    for (auto& [id, home] : s.homes) {
+      if (id <= previous) return false;
+      previous = id;
+      if (away != s.elsewhere.end() && away->first == id) {
+        if (away->second.id != id || !app(away->second.pid).pid || window(id).id) return false;
+        ++away;
+      } else if (!window(id).id) {
+        return false;
+      }
+    }
+    if (away != s.elsewhere.end()) return false;
+  }
+  return true;
+}
+
+std::optional<std::string> InvariantChecker::check(const State& s) {
+  if (!matches(s) && !index(s)) return violation_general(s);
+
+  if (s.front && !s.apps.empty() && s.apps.front().pid != *s.front && app(*s.front).pid) return violation_general(s);
   for (auto [pid, id] : s.focused) {
-    const WinPid* wp = find_win(id);
-    if (!wp || wp->pid != pid) return std::format("app {}'s focused window {} is not its own", pid, id);
+    if (window(id).pid != pid || !pid) return violation_general(s);
   }
   for (const auto& [id, pending] : s.framing) {
-    if (!find_win(id)) return std::format("a frame request waits on window {}, which is gone", id);
+    if (!window(id).id) return violation_general(s);
   }
-  if (s.store.size() > kMaxStoreKeys) return std::format("{} store keys, more than {}", s.store.size(), kMaxStoreKeys);
   for (WindowId id : s.dragged) {
-    if (!find_win(id)) return std::format("window {} is being dragged but is gone", id);
-  }
-  if (s.focusing && !find_win(s.focusing->id)) {
-    return std::format("a window.focus waits on window {}, which is gone", s.focusing->id);
+    if (!window(id).id) return violation_general(s);
   }
   for (Pid pid : s.unlisted) {
-    if (!has_pid(pid)) return std::format("app {} waits for its first listing but is not running", pid);
+    if (!app(pid).pid) return violation_general(s);
   }
-  if (s.waits.size() > kMaxWaits) return std::format("{} waits, more than {}", s.waits.size(), kMaxWaits);
-  if (s.summon && s.summon->phase != PendingSummon::Phase::Launching && !has_pid(s.summon->pid)) {
-    return std::format("a summon waits on app {}, which is not running", s.summon->pid);
-  }
+  if (s.focusing && !window(s.focusing->id).id) return violation_general(s);
+  if (s.summon && s.summon->phase != PendingSummon::Phase::Launching && !app(s.summon->pid).pid)
+    return violation_general(s);
+  if (s.store.size() > kMaxStoreKeys || s.waits.size() > kMaxWaits || s.reloads.size() > kMaxPendingReloads)
+    return violation_general(s);
+  // In debug builds (including fuzzing), verify the fast answer independently
+  // with the sorted lists, even when all the lookup tables were reused.
+  assert(!violation_general(s));
   return std::nullopt;
 }
 
-}  // namespace
-
 std::optional<std::string> violation(const State& s) {
-  if (s.apps.size() <= 32 && s.windows.size() <= 128) return violation_fast<6, 8>(s);
-  if (s.apps.size() <= 64 && s.windows.size() <= 256) return violation_fast<7, 9>(s);
-  return violation_large(s);
+  InvariantChecker checker;
+  return checker.check(s);
 }
 
 const Binding* find_binding(const State& state, Chord chord) {

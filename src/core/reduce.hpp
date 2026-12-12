@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <optional>
 #include <string>
@@ -33,9 +34,42 @@ struct Step {
 [[nodiscard]] std::vector<Effect> reduce_in_place(State& state, const Event& event);
 [[nodiscard]] Step reduce(State state, const Event& event);
 
+// One per event stream. Reuse the app/window lookup tables only after
+// comparing every key and owner with the entries that built them.
+class InvariantChecker {
+ public:
+  [[nodiscard]] std::optional<std::string> check(const State& s);
+
+ private:
+  struct App {
+    Pid pid;
+    bool grouped;
+  };
+  struct Owner {
+    WindowId id;
+    Pid pid;
+  };
+  bool matches(const State& s) const;
+  bool index(const State& s);
+  App& app(Pid pid);
+  Owner& window(WindowId id);
+
+  static constexpr std::size_t kApps = 128;
+  static constexpr std::size_t kWindows = 512;
+  std::array<App, 2 * kApps> apps_;
+  std::array<Owner, 2 * kWindows> windows_;
+  std::array<Pid, kApps> pids_;
+  std::array<Owner, kWindows> owners_;
+  std::array<WindowId, kWindows> homes_;
+  unsigned app_shift_ = 0;
+  unsigned win_shift_ = 0;
+  std::size_t app_count_ = 0;
+  std::size_t window_count_ = 0;
+  bool valid_ = false;
+};
+
 // The first broken invariant of a state, or nothing if it is consistent.
-// What reduce promises after every step; tests, the fuzzer and the daemon
-// check it. Cheap: linear in apps and windows.
+// Use InvariantChecker instead when checking a stream of successive states.
 [[nodiscard]] std::optional<std::string> violation(const State& state);
 
 // The binding a chord triggers, if any. Pure and allocation-free, so the event

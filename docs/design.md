@@ -338,12 +338,15 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
 - Unit tests cover chord parsing, the reducer (each summon path, deadlines,
   supersession, reload, Lua bindings), the protocol, the Lua runtime (bound
   functions, errors, time limits, reloads) and the socket.
-- **Invariants are code.** `violation(state)` (src/core/reduce.hpp) checks
-  that no app is listed twice, the front app leads the recency order, each
-  window belongs to one running app, and every pending summon, frame, focus,
-  home and drag names something that exists. The daemon checks it after
-  every event: a broken invariant is logged once, with the event that broke
-  it, and stops a debug build.
+- **Invariants are code.** The daemon and replay run `InvariantChecker`
+  after every event. It checks app recency, unique ownership, grouping,
+  homes, pending operations and queue limits. It reuses lookups only when
+  every app id, window id and owner, and home id matches in order and no
+  windows are off screen. Focus and pending work are always checked afresh.
+  A sorted check handles large states, diagnoses failures and independently
+  verifies the fast path in debug and fuzz builds. `violation(state)` runs
+  a single check without any prior state. The daemon logs a broken invariant
+  once with the event that broke it and stops a debug build.
 - A property test runs 300 random sequences of launches, quits, activations,
   window listings and moves, pointer presses, platform answers, deadlines and
   requests. It checks the invariants after every step, that every request

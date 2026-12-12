@@ -161,7 +161,7 @@ class Daemon {
   // few dozen windows. A broken one is a bug in ssg; log it once until the
   // state is consistent again, and stop a debug build at it.
   void check(const Event& event) {
-    auto broken = violation(state_);
+    auto broken = invariants_.check(state_);
     if (broken && !broken_) {
       platform::log(Log::Level::Error, std::format("invariant broken after event #{} ({}): {}", event.index(),
                                                    event_name(event), *broken));
@@ -328,6 +328,7 @@ class Daemon {
   std::vector<dispatch_source_t> signal_sources_;
   platform::Post post_;
   State state_;
+  InvariantChecker invariants_;
   std::unique_ptr<ipc::Server> server_;
   std::unique_ptr<platform::HotkeyTap> tap_;
   std::unique_ptr<platform::Workspace> workspace_;

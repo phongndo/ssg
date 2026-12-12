@@ -42,6 +42,7 @@ int run_replay(std::span<char*> args) {
   }
 
   State state;
+  InvariantChecker invariants;
   std::map<std::string_view, std::size_t> events;
   std::map<std::string_view, std::size_t> effects;
   std::size_t n = 0;
@@ -73,7 +74,7 @@ int run_replay(std::span<char*> args) {
       std::println("#{:<6} {:>10.1f} ms  {}{}", n, std::chrono::duration<double, std::milli>(at - first).count(),
                    event_name(*event), caused);
     }
-    if (auto broken = violation(state)) {
+    if (auto broken = invariants.check(state)) {
       std::println(stderr, "ssg: invariant broken after event #{} ({}): {}", n, event_name(*event), *broken);
       return kFailed;
     }
