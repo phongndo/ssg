@@ -622,6 +622,22 @@ TEST_CASE("a window on another Desktop is not closed, and comes back as it was")
   CHECK_FALSE(violation(h.state));
 }
 
+TEST_CASE("a listing cannot steal an id on another Desktop or create the same window twice") {
+  Hooked h;
+  h.feed(WindowsListed{10, {}, std::nullopt, h.now, {10}});
+  Window first = at(21, 20, {10, 20, 300, 400});
+  h.feed(WindowsListed{
+      20, {window(10, 20), window(30, 20), first, window(20, 20), window(21, 20), window(20, 20)}, 10, h.now});
+  CHECK_FALSE(violation(h.state));
+  CHECK_FALSE(h.state.focused.contains(20));
+  CHECK(h.state.elsewhere.at(10).pid == 10);
+  CHECK(h.state.homes.at(21) == first.frame);
+  CHECK(h.state.windows == std::vector<Window>{window(30, 30), first, window(20, 20)});
+  REQUIRE(h.all<CallLua>().size() == 1);
+  CHECK(h.only<CallLua>().window == 21);
+  CHECK(h.only<CallLua>().function == h.created);
+}
+
 TEST_CASE("window.closed runs for a window that closes and for each window of an app that quits") {
   Hooked h;
   h.feed(WindowsListed{30, {window(30, 30), window(31, 30)}, std::nullopt, h.now});

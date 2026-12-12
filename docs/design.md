@@ -126,7 +126,12 @@ Measured on macOS 27 (M-series, December 2026):
 - **Windows are plain data in the core.** `WindowsListed` replaces an app's
   windows, `WindowUpdated` one window, `WindowFocused` an app's focused window.
   Events can arrive after the window closed or the app quit; the reducer
-  ignores what it does not know. A window id belongs to one app.
+  ignores what it does not know. Each app's visible windows form one group.
+  Each window has a unique id and one home, including windows on other
+  Desktops. During a listing, a home for an id outside that app's previous
+  windows signals a duplicate or a window owned by another app. A raise
+  must match the window and sequence requested. A frame readback must
+  match the window and its owner before it can update the cache.
 - **One coordinate system:** points, origin at the top left of the main
   display, y down, as the Accessibility API reports windows. AppKit's screens
   are converted at the boundary (`from_appkit` in `src/core/geometry.hpp`).

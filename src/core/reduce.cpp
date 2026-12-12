@@ -390,143 +390,79 @@ class Reducer {
   void operator()(const WindowsListed& e) {
     if (!find_pid(e.pid)) return;
 
-    // Fast in-place path: app has no windows elsewhere and reports the exact
-    // same window IDs in the same order (the common case on periodic resyncs).
-    // Updates windows in place without moving other apps' windows, sorting
-    // other IDs, or allocating temporary vectors.
-    bool has_elsewhere = false;
-    for (const auto& [id, w] : s_.elsewhere) {
-      if (w.pid == e.pid) {
-        has_elsewhere = true;
-        break;
+    // Windows of one app are grouped. Find its range once. Also account
+    // for any windows it has on Desktops that aren't showing.
+    auto first = std::ranges::find(s_.windows, e.pid, &Window::pid);
+    auto last = std::find_if(first, s_.windows.end(), [&](const Window& w) { return w.pid != e.pid; });
+    auto away_count = std::ranges::count_if(s_.elsewhere, [&](const auto& entry) { return entry.second.pid == e.pid; });
+    auto current = std::span(first, last);
+    bool seeding = !s_.unlisted.empty() && s_.unlisted.erase(e.pid) > 0;
+    std::optional<WindowId> focused_match;
+    auto finish = [&] {
+      if (focused_match) {
+        s_.focused[e.pid] = *focused_match;
+      } else {
+        s_.focused.erase(e.pid);
       }
-    }
-    if (!has_elsewhere && e.windows.size() <= kMaxWindowsPerApp) {
-      std::array<std::size_t, kMaxWindowsPerApp> old_idx{};
-      std::size_t old_count = 0;
-      for (std::size_t i = 0; i < s_.windows.size(); ++i) {
-        if (s_.windows[i].pid == e.pid) {
-          if (old_count < kMaxWindowsPerApp) old_idx[old_count] = i;
-          ++old_count;
-        }
+      reopened(e.pid);
+    };
+
+    // A periodic resync usually has the same windows in the same order.
+    if (away_count == 0 && current.size() <= kMaxWindowsPerApp &&
+        std::ranges::equal(current, e.windows, [&](const Window& old, const Window& w) {
+          return w.pid == e.pid && w.id != 0 && w.id == old.id;
+        })) {
+      for (std::size_t i = 0; i < current.size(); ++i) {
+        const auto& w = e.windows[i];
+        if (e.focused == w.id) focused_match = w.id;
+        if (state_changed(current[i], w)) run_hooks(kWindowState, w.id);
+        current[i] = w;
       }
-      if (old_count == e.windows.size()) {
-        bool same_ids = true;
-        for (std::size_t i = 0; i < old_count; ++i) {
-          const Window& nw = e.windows[i];
-          if (nw.pid != e.pid || nw.id == 0 || nw.id != s_.windows[old_idx[i]].id) {
-            same_ids = false;
-            break;
-          }
-        }
-        if (same_ids) {
-          if (!s_.unlisted.empty()) s_.unlisted.erase(e.pid);
-          std::optional<WindowId> focused_match;
-          for (std::size_t i = 0; i < old_count; ++i) {
-            Window& cur = s_.windows[old_idx[i]];
-            const Window& nw = e.windows[i];
-            if (e.focused && nw.id == *e.focused) focused_match = nw.id;
-            bool changed = state_changed(cur, nw);
-            cur = nw;
-            if (changed) run_hooks(kWindowState, nw.id);
-          }
-          if (focused_match) {
-            s_.focused[e.pid] = *focused_match;
-          } else {
-            s_.focused.erase(e.pid);
-          }
-          reopened(e.pid);
-          return;
-        }
-      }
+      finish();
+      return;
     }
 
-    // Move what this app had (on screen, and on Desktops not showing) out
-    // without allocating a std::map or copying window titles.
-    std::vector<Window> before;
-    std::size_t write = 0;
-    for (std::size_t read = 0; read < s_.windows.size(); ++read) {
-      if (s_.windows[read].pid == e.pid) {
-        before.push_back(std::move(s_.windows[read]));
-      } else {
-        if (write != read) s_.windows[write] = std::move(s_.windows[read]);
-        ++write;
-      }
-    }
-    s_.windows.resize(write);
+    // Move out the app's old windows, keeping their titles for close hooks.
+    struct Previous {
+      Window window;
+      bool listed = false;
+    };
+    std::vector<Previous> before;
+    before.reserve(current.size() + static_cast<std::size_t>(away_count));
+    for (auto& w : current) before.push_back({std::move(w)});
+    s_.windows.erase(first, last);
     s_.elsewhere.erase_if([&](auto& entry) {
       if (entry.second.pid != e.pid) return false;
-      before.push_back(std::move(entry.second));
+      before.push_back({std::move(entry.second)});
       return true;
     });
-    std::ranges::sort(before, {}, &Window::id);
+    auto by_id = [](const Previous& p) { return p.window.id; };
+    std::ranges::sort(before, {}, by_id);
 
-    // Index remaining on-screen windows (from other apps) in an O(W) stack hash
-    // set for O(1) duplicate rejection (sorting fallback only when > 256 windows).
-    constexpr std::size_t kOtherBits = 9;
-    constexpr std::size_t kOtherCap = std::size_t{1} << kOtherBits;
-    std::array<WindowId, kOtherCap> other_ht{};
-    std::vector<WindowId> other_sorted;
-    const bool use_ht = s_.windows.size() <= kOtherCap / 2;
-    auto hash_other = [](WindowId id) noexcept -> std::size_t {
-      return static_cast<std::size_t>((id * 2654435761u) >> (32u - kOtherBits));
-    };
-    if (use_ht) {
-      for (const auto& w : s_.windows) {
-        if (w.id == 0) continue;
-        std::size_t idx = hash_other(w.id);
-        while (other_ht[idx] != 0) idx = (idx + 1) & (kOtherCap - 1);
-        other_ht[idx] = w.id;
-      }
-    } else {
-      other_sorted.reserve(s_.windows.size());
-      for (const auto& w : s_.windows) other_sorted.push_back(w.id);
-      std::ranges::sort(other_sorted);
-    }
-    auto in_other = [&](WindowId id) noexcept -> bool {
-      if (use_ht) {
-        std::size_t idx = hash_other(id);
-        while (other_ht[idx] != 0) {
-          if (other_ht[idx] == id) return true;
-          idx = (idx + 1) & (kOtherCap - 1);
-        }
-        return false;
-      }
-      return std::ranges::binary_search(other_sorted, id);
-    };
-
-    bool seeding = !s_.unlisted.empty() && s_.unlisted.erase(e.pid) > 0;
-
-    std::array<WindowId, kMaxWindowsPerApp> listed_buf{};
     std::size_t listed_count = 0;
-    std::optional<WindowId> focused_match;
     s_.windows.reserve(s_.windows.size() + std::min(e.windows.size(), kMaxWindowsPerApp));
     for (const auto& w : e.windows) {
       if (listed_count == kMaxWindowsPerApp) break;
       if (w.pid != e.pid || w.id == 0) continue;
-      bool dup = false;
-      for (std::size_t i = 0; i < listed_count; ++i) {
-        if (listed_buf[i] == w.id) {
-          dup = true;
-          break;
-        }
-      }
-      if (dup || in_other(w.id) || (!s_.elsewhere.empty() && s_.elsewhere.contains(w.id))) {
-        continue;
+      auto old = std::ranges::lower_bound(before, w.id, {}, by_id);
+      bool created = old == before.end() || old->window.id != w.id;
+      if (created) {
+        // Every window, even on another Desktop, has a home. An existing
+        // home means another app owns this id or we just saw it twice.
+        if (!s_.homes.try_emplace(w.id, w.frame).second) continue;
+      } else {
+        if (old->listed) continue;
+        old->listed = true;
       }
       s_.windows.push_back(w);
       if (e.focused && w.id == *e.focused) focused_match = w.id;
-      listed_buf[listed_count++] = w.id;
-      auto old = std::ranges::lower_bound(before, w.id, {}, &Window::id);
-      if (old == before.end() || old->id != w.id) {
-        s_.homes.try_emplace(w.id, w.frame);
+      ++listed_count;
+      if (created) {
         if (!seeding) run_hooks(kWindowCreated, w.id);
-      } else if (state_changed(*old, w)) {
+      } else if (state_changed(old->window, w)) {
         run_hooks(kWindowState, w.id);
       }
     }
-    std::span<WindowId> listed(listed_buf.data(), listed_count);
-    std::ranges::sort(listed);
 
     // A window missing from the listing is on another Desktop, or closed.
     std::array<WindowId, kMaxWindowsPerApp> closed_buf{};
@@ -544,8 +480,8 @@ class Reducer {
         heap.push_back(id);
       }
     };
-    for (auto& w : before) {
-      if (std::ranges::binary_search(listed, w.id)) continue;
+    for (auto& [w, listed] : before) {
+      if (listed) continue;
       if (std::ranges::contains(e.elsewhere, w.id)) {
         push_id(elsewhere_buf, elsewhere_n, elsewhere_heap, w.id);
         s_.elsewhere.emplace(w.id, std::move(w));
@@ -560,12 +496,7 @@ class Reducer {
                                                    ? std::span<const WindowId>(elsewhere_buf.data(), elsewhere_n)
                                                    : std::span<const WindowId>(elsewhere_heap);
     forget_removed(closed_span, elsewhere_span);
-    if (focused_match) {
-      s_.focused[e.pid] = *focused_match;
-    } else {
-      s_.focused.erase(e.pid);
-    }
-    reopened(e.pid);
+    finish();
   }
 
   void operator()(const WindowUpdated& e) {
