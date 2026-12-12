@@ -143,18 +143,17 @@ class Daemon {
 
   void dispatch(const Event& event) {
     if (recording_) write_record(event);
-    Step step = reduce(std::move(state_), event);
-    state_ = std::move(step.state);
+    auto effects = reduce_in_place(state_, event);
     check(event);
     if (std::holds_alternative<ConfigLoaded>(event) || std::holds_alternative<Started>(event)) publish_chords();
-    if (std::ranges::any_of(step.effects, [](const Effect& e) { return std::holds_alternative<CallLua>(e); })) {
+    if (std::ranges::any_of(effects, [](const Effect& e) { return std::holds_alternative<CallLua>(e); })) {
       snapshot_ = snapshots_.capture([this] { return world(); });
       if (!snapshot_ && !lua_overloaded_) {
         platform::log(Log::Level::Error, "Lua is behind; skipping key and hook callbacks until a snapshot is free");
       }
       lua_overloaded_ = !snapshot_;
     }
-    for (auto& effect : step.effects) std::visit([this](auto& e) { perform(e); }, effect);
+    for (auto& effect : effects) std::visit([this](auto& e) { perform(e); }, effect);
     snapshot_.reset();
   }
 

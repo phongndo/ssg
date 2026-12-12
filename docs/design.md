@@ -46,10 +46,11 @@ socket ─▶ │ IPC server   │ ───────────▶ │     
                                                       ▼ LoadConfig, Reply, Log
 ```
 
-- **The core is pure** (`src/core/`). `reduce(state, event)` returns a new state and
-  a list of effects: data that says what to do, not code that does it. It reads
-  no clock, since every event carries its time, and touches no macOS API. It
-  builds and tests on Linux.
+- **The core is deterministic** (`src/core/`). `reduce(state, event)` returns
+  a new state and a list of effects. It wraps `reduce_in_place`, which the
+  daemon and replay call directly on the state they own. Every event carries
+  its time, so the core needs no clock or macOS API. It builds and tests on
+  Linux.
 - **The daemon performs effects** (`src/daemon/daemon.cpp`). The results come back as
   events, so every decision stays in the reducer and can be tested.
 - **Timeouts are deadlines.** A step that may not finish starts a deadline; a

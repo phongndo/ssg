@@ -28,9 +28,9 @@ struct Step {
   std::vector<Effect> effects;
 };
 
-// The whole of ssg's behaviour: a new state and the effects to perform.
-// Pure: the same state and event always give the same step. Take the state by
-// value and move it in, so the common case copies nothing.
+// The same state and event always give the same step. When the caller
+// owns the state, update it directly instead of moving it out and back.
+[[nodiscard]] std::vector<Effect> reduce_in_place(State& state, const Event& event);
 [[nodiscard]] Step reduce(State state, const Event& event);
 
 // The first broken invariant of a state, or nothing if it is consistent.

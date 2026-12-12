@@ -62,10 +62,9 @@ int run_replay(std::span<char*> args) {
     Time at = std::visit([](const auto& e) { return e.at; }, *event);
     if (n == 1) first = at;
     events[event_name(*event)]++;
-    auto step = reduce(std::move(state), *event);
-    state = std::move(step.state);
+    auto caused_effects = reduce_in_place(state, *event);
     std::string caused;
-    for (const auto& effect : step.effects) {
+    for (const auto& effect : caused_effects) {
       std::string_view name = kEffectNames[effect.index()];
       effects[name]++;
       if (trace) caused += std::format("{}{}", caused.empty() ? " -> " : ", ", name);

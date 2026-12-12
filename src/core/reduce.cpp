@@ -1089,16 +1089,17 @@ class Reducer {
   Time at_;
 };
 
-Time time_of(const Event& event) {
-  return std::visit([](const auto& e) { return e.at; }, event);
-}
-
 }  // namespace
 
+std::vector<Effect> reduce_in_place(State& state, const Event& event) {
+  std::vector<Effect> effects;
+  std::visit([&](const auto& e) { Reducer{state, effects, e.at}(e); }, event);
+  return effects;
+}
+
 Step reduce(State state, const Event& event) {
-  Step step{std::move(state), {}};
-  std::visit(Reducer{step.state, step.effects, time_of(event)}, event);
-  return step;
+  auto effects = reduce_in_place(state, event);
+  return {std::move(state), std::move(effects)};
 }
 
 }  // namespace ssg
