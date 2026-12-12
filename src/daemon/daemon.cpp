@@ -147,7 +147,7 @@ class Daemon {
     check(event);
     if (std::holds_alternative<ConfigLoaded>(event) || std::holds_alternative<Started>(event)) publish_chords();
     if (std::ranges::any_of(effects, [](const Effect& e) { return std::holds_alternative<CallLua>(e); })) {
-      snapshot_ = snapshots_.capture([this] { return world(); });
+      snapshot_ = snapshots_.capture([this](config::World& w) { w.read(state_); });
       if (!snapshot_ && !lua_overloaded_) {
         platform::log(Log::Level::Error, "Lua is behind; skipping key and hook callbacks until a snapshot is free");
       }
@@ -212,11 +212,6 @@ class Daemon {
     });
   }
 
-  config::World world() const {
-    return {state_.front, state_.apps,      state_.windows,   state_.focused, state_.screens,
-            state_.homes, state_.pointer_x, state_.pointer_y, state_.store};
-  }
-
   void perform(const LoadConfig& e) {
     on_lua([this, path = e.path] {
       // Read the world only now, on the main queue: Lua jobs queued before
@@ -228,7 +223,7 @@ class Daemon {
       } read{this, {}};
       dispatch_sync_f(dispatch_get_main_queue(), &read, [](void* context) {
         auto* r = static_cast<Read*>(context);
-        r->world = r->self->world();
+        r->world.read(r->self->state_);
       });
       const config::World& w = read.world;
       auto loaded = lua_->load(path, w);

@@ -1,8 +1,7 @@
 #pragma once
 
-#include <algorithm>
-#include <array>
 #include <memory>
+#include <mutex>
 
 #include "config/config.hpp"
 
@@ -18,15 +17,34 @@ class LuaSnapshots {
   // Called on the main thread. Only copy the world once a slot is available.
   template <class ReadWorld>
   std::shared_ptr<const config::World> capture(ReadWorld read_world) {
-    auto slot = std::ranges::find_if(slots_, [](const auto& ref) { return ref.expired(); });
-    if (slot == slots_.end()) return {};
-    auto world = std::make_shared<const config::World>(read_world());
-    *slot = world;
+    std::unique_ptr<config::World> buffer;
+    {
+      std::lock_guard lock(pool_->mutex);
+      if (pool_->active == capacity) return {};
+      buffer = std::move(pool_->spare);
+      if (!buffer) buffer = std::make_unique<config::World>();
+      ++pool_->active;
+    }
+
+    // The last hook may release its copy on a different thread. Keep one
+    // spare, never a whole queue's worth. Copy and free outside the lock.
+    std::shared_ptr<config::World> world(buffer.release(), [pool = pool_](config::World* w) {
+      std::unique_ptr<config::World> released(w);
+      std::lock_guard lock(pool->mutex);
+      --pool->active;
+      if (!pool->spare) pool->spare = std::move(released);
+    });
+    read_world(*world);
     return world;
   }
 
  private:
-  std::array<std::weak_ptr<const config::World>, capacity> slots_;
+  struct Pool {
+    std::mutex mutex;
+    std::size_t active = 0;
+    std::unique_ptr<config::World> spare;
+  };
+  std::shared_ptr<Pool> pool_ = std::make_shared<Pool>();
 };
 
 }  // namespace ssg

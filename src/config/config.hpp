@@ -32,6 +32,20 @@ struct World {
   double pointer_x = 0;  // where the left button last came up
   double pointer_y = 0;
   std::map<std::string, std::string> store = {};  // what store.set kept
+
+  // Refresh a snapshot only while the caller has exclusive ownership.
+  // Assignment lets the vectors and their strings reuse their storage.
+  void read(const State& state) {
+    front = state.front;
+    apps = state.apps;
+    windows = state.windows;
+    focused = state.focused;
+    screens = state.screens;
+    homes = state.homes;
+    pointer_x = state.pointer_x;
+    pointer_y = state.pointer_y;
+    store = state.store;
+  }
 };
 
 // What a config sets up: its key bindings and its event hooks.

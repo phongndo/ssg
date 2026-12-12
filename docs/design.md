@@ -75,7 +75,9 @@ socket ─▶ │ IPC server   │ ───────────▶ │     
   `os.execute` can keep the queue busy. At most 16 events retain snapshots
   for Lua at once. When those slots fill, ssg logs the overload and skips the
   callbacks of newly arriving events until a slot opens. All hooks for one
-  event share a slot. Reloads have a separate limit of 16 outstanding loads.
+  event share a slot. After the last hook releases a snapshot, the daemon
+  keeps at most one spare buffer. The main thread refreshes every field
+  before sharing it again. Reloads have a separate limit of 16 outstanding loads.
   An excess request gets a `busy` reply. `require` loads Lua files only:
   ssg is built without `dlopen`, so no native code enters the daemon.
 - **Primitives over features.** ssg provides small pieces and Lua composes
