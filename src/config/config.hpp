@@ -71,6 +71,7 @@ struct Config {
 //                                       minimized or restored, enters or leaves
 //                                       full screen, changes Desktop, or its
 //                                       app hides or shows
+//   ssg.on("screen.changed", function)  call function() when ssg.screens() changes
 //   ssg.summon(app)                     bundle id, or a table from front()/apps();
 //                                       { bundle_id = ..., launch = false } never launches
 //   ssg.run(method [, params])          any command a key can run, e.g.
@@ -100,7 +101,7 @@ class Runtime {
                                           std::chrono::milliseconds limit = std::chrono::seconds(1));
 
   // Calls a function bound to a key or hook and returns the commands it
-  // issued, in order. A hook's function gets `window` as a table; if that
+  // issued, in order. A window hook gets `window` as a table; if that
   // window is not in `world`, it has gone and nothing runs. A function from a
   // config that has since been replaced does nothing. A call that runs longer
   // than `limit` is stopped.

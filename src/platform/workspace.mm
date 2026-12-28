@@ -91,6 +91,28 @@ Time now() {
   return std::chrono::steady_clock::now().time_since_epoch();
 }
 
+void run_loop() {
+  // CFRunLoopRun alone leaves NSScreen.visibleFrame cached across Dock changes.
+  [NSApplication sharedApplication];
+  [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+  [NSApp run];
+}
+
+void stop_loop() {
+  [NSApp stop:nil];
+  // A stop from a dispatch source needs an event to wake nextEventMatchingMask.
+  NSEvent* wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                     location:NSZeroPoint
+                                modifierFlags:0
+                                    timestamp:0
+                                 windowNumber:0
+                                      context:nil
+                                      subtype:0
+                                        data1:0
+                                        data2:0];
+  if (wake) [NSApp postEvent:wake atStart:NO];
+}
+
 void on_main(std::function<void()> fn) {
   auto* heap = new std::function<void()>(std::move(fn));
   dispatch_async_f(dispatch_get_main_queue(), heap, [](void* context) {

@@ -156,6 +156,11 @@ ssg.bind("alt-shift-l", function() tile.focus("right") end)
     run(hook(kWindowState), id);
   }
 
+  void dock_height(double height) {
+    world.screens.front().visible.h = kVisible.h - height;
+    run(hook(kScreenChanged));
+  }
+
   void focus(WindowId id) {
     world.focused[find(id)->pid] = id;
     world.front = find(id)->pid;
@@ -248,6 +253,107 @@ TEST_CASE("ssg.tile: stack fills new windows, leaves the others, and sends a dra
   CHECK(sim.frame(1) == left);  // untouched
   sim.drag(1, {300, 300, 485, 750}, 400, 310);
   CHECK(sim.frame(1) == left);
+}
+
+TEST_CASE("ssg.tile: the hidden Dock releases a clamped stack and a snapped half") {
+  Sim sim("stack");
+  sim.open(1);
+  sim.key("alt-h");
+  Rect left = sim.frame(1);
+  sim.open(2);
+  sim.open(3);
+  int before = sim.commands;
+  sim.dock_height(88);
+  CHECK(sim.commands == before);
+  // AppKit moves some windows to the menu bar. Others stay at the
+  // requested origin and ssg reads the shortened height back as their home.
+  sim.find(1)->frame = {left.x, 30, left.w, 682};
+  sim.find(2)->frame = sim.world.homes[2] = {10, 40, 980, 682};
+  sim.open(4);  // opened while the Dock still held space
+  CHECK(sim.frame(4).h == 662);
+  sim.open(5);
+  sim.key("alt-l");  // snapped while the display was short
+  before = sim.commands;
+  sim.dock_height(0);
+  CHECK(sim.commands == before + 4);
+  CHECK(sim.frame(1) == left);
+  CHECK(sim.frame(2) == kArea);
+  CHECK(sim.frame(3) == kArea);
+  CHECK(sim.frame(4) == kArea);
+  CHECK(sim.frame(5) == Rect{505, 40, 485, 750});
+}
+
+TEST_CASE("ssg.tile: Dock recovery skips floating, minimized, custom and other displays' windows") {
+  Sim sim("stack");
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
+  sim.open(1);
+  sim.key("alt-space");
+  sim.open(2);
+  sim.minimize(2, true);
+  sim.existing(3);
+  sim.open(4, 2);
+  sim.existing(5);
+  sim.dock_height(88);
+  for (WindowId id : {1, 2, 4}) sim.find(id)->frame = {10, 30, 980, 682};
+  sim.find(3)->frame = sim.world.homes[3] = {10, 30, 640, 682};  // custom width
+  sim.find(5)->frame = sim.world.homes[5] = {1010, 30, 980, 682};
+  int before = sim.commands;
+  sim.dock_height(0);
+  CHECK(sim.commands == before);
+}
+
+TEST_CASE("ssg.tile: only the display and Desktop that lost the space recover it") {
+  Sim sim("stack");
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 682}, kDesktop});
+  sim.existing(1);
+  sim.existing(2);
+  sim.find(1)->frame = sim.world.homes[1] = {10, 30, 980, 682};
+  sim.find(2)->frame = sim.world.homes[2] = {1010, 30, 980, 682};
+  sim.dock_height(88);
+  sim.world.screens[0].space = ++sim.find(1)->space;
+  for (auto& screen : sim.world.screens) screen.visible.h = kVisible.h;
+  std::ranges::reverse(sim.world.screens);
+  sim.run(sim.hook(kScreenChanged));
+  CHECK(sim.commands == 1);
+  CHECK(sim.frame(1) == Rect{10, 30, 980, 682});
+  CHECK(sim.frame(2) == Rect{1010, 40, 980, 750});
+}
+
+TEST_CASE("ssg.tile: screen changes do not retain transient Desktop and display IDs") {
+  Sim sim("stack", R"(
+ssg.bind("alt-m", function()
+  collectgarbage("collect")
+  collectgarbage("collect")
+  ssg.run("store.set", { key = "heap", value = tostring(collectgarbage("count")) })
+end)
+)");
+  auto cycle = [&](int count) {
+    auto& screen = sim.world.screens.front();
+    for (int i = 0; i < count; ++i) {
+      ++screen.id;
+      ++screen.space;
+      sim.dock_height(88);
+      sim.dock_height(0);
+    }
+    sim.key("alt-m");
+    return std::stod(sim.world.store.at("heap"));
+  };
+  const double warm = cycle(20);
+  // Allow 64 KiB for Lua's internal tables after collection.
+  CHECK(cycle(2000) < warm + 64);
+}
+
+TEST_CASE("ssg.tile: Dock recovery keeps the bsp split ratios") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-g");
+  Rect left = sim.frame(1), right = sim.frame(2);
+  sim.dock_height(88);
+  sim.find(1)->frame.h = 682;
+  sim.dock_height(0);
+  CHECK(sim.frame(1) == left);
+  CHECK(sim.frame(2) == right);
 }
 
 TEST_CASE("ssg.tile: in bsp, dropping a window on another swaps them; dragging an edge resizes the split") {

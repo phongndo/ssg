@@ -573,7 +573,11 @@ class Reducer {
     s_.released = e.at;
   }
 
-  void operator()(const ScreensChanged& e) { s_.screens = e.screens; }
+  void operator()(const ScreensChanged& e) {
+    if (s_.screens == e.screens) return;
+    s_.screens = e.screens;
+    run_hooks(kScreenChanged);
+  }
 
   void operator()(const LaunchFailed& e) {
     if (s_.summon && s_.summon->phase == Phase::Launching && s_.summon->app.bundle_id == e.bundle_id) {
@@ -832,7 +836,7 @@ class Reducer {
     s_.framing.erase(it);
   }
 
-  void run_hooks(std::string_view event, WindowId id) {
+  void run_hooks(std::string_view event, std::optional<WindowId> id = std::nullopt) {
     for (const auto& hook : s_.hooks) {
       if (hook.event == event) fx_.push_back(CallLua{hook.function, id});
     }

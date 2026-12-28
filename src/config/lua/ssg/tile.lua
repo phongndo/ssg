@@ -18,8 +18,9 @@
 -- another to swap them, and drag a window's edge to resize its split.
 --
 -- Loading moves nothing: windows move when one opens or closes, when you
--- press a key, or when you let go of a drag. The layouts are kept with
--- store.set, so `ssg reload` keeps them; restarting ssg starts afresh.
+-- press a key, when you let go of a drag, or when the Dock releases space
+-- it took from a tile. Layouts persist across `ssg reload` through store.set.
+-- Restarting ssg starts afresh.
 
 ---@alias ssg.tile.Name "stack"|"bsp"
 ---@alias ssg.tile.Dir "left"|"right"|"up"|"down"
@@ -457,44 +458,37 @@ end
 -- "Displays have separate Spaces" off, one Desktop spans every display, and
 -- each display still lays out its own windows. A window on every Desktop, or
 -- a Mac where ssg cannot tell Desktops apart, has its display's: "s<display>".
-local key_parts = {}
-
 local function key_for(sp, screen_id)
-  if sp and sp ~= 0 then
-    local k = "d" .. sp .. ":" .. screen_id
-    if not key_parts[k] then key_parts[k] = { sp, screen_id } end
-    return k
-  end
-  local k = "s" .. screen_id
-  if not key_parts[k] then key_parts[k] = { 0, screen_id } end
-  return k
+  if sp and sp ~= 0 then return "d" .. sp .. ":" .. screen_id end
+  return "s" .. screen_id
 end
 
+-- A layout pass reads the same key repeatedly. Don't keep past Desktop IDs.
+local last_key, last_space, last_screen
 local function parse_key(key)
-  local parts = key_parts[key]
-  if parts then return parts[1], parts[2] end
+  if key == last_key then return last_space, last_screen end
   local sp, sid = key:match("^d(%d+):(%d+)$")
-  if sp then
-    parts = { tonumber(sp), tonumber(sid) }
-  else
-    parts = { 0, tonumber(key:match("^s(%d+)$")) or 0 }
-  end
-  key_parts[key] = parts
-  return parts[1], parts[2]
+  last_key = key
+  last_space = tonumber(sp) or 0
+  last_screen = tonumber(sid or key:match("^s(%d+)$")) or 0
+  return last_space, last_screen
 end
 
 local function key_of(w, screens)
   return key_for(w.space, screen_id_of(w, screens))
 end
 
-local function screen_for(key, screens)
-  screens = screens or ssg.screens()
-  local _, id = parse_key(key)
+local function screen_by_id(id, screens)
   for i = 1, #screens do
     local s = screens[i]
     if s.id == id then return s end
   end
   return nil
+end
+
+local function screen_for(key, screens)
+  local _, id = parse_key(key)
+  return screen_by_id(id, screens or ssg.screens())
 end
 
 -- The Desktop the focused window is on, else the main display's.
@@ -1034,6 +1028,59 @@ end
 
 -- Hooks ---------------------------------------------------------------------
 
+-- AppKit can shorten a window to the whole available height and push it
+-- against the menu bar. When the Dock lets go, repair just those windows
+-- and any tiled in the meantime. Keep a snapped window's horizontal edges.
+local function restore_height(w, old, v)
+  local f, gap = w.frame, opts.gap
+  local clipped = abs(f.h - old.h) < 1 and (f.y == old.y or f.y == old.y + gap)
+  local tiled = abs(f.h - (old.h - 2 * gap)) < 1 and f.y == old.y + gap
+  if not clipped and not tiled then return end
+  local home = w.home
+  if clipped and home and home.x == f.x and home.w == f.w and home.h > f.h
+    and home.y >= v.y and home.y + home.h <= v.y + v.h then
+    set_frame(w.id, home)
+  else
+    local full = v.w - 2 * gap
+    local half = (full - gap) / 2
+    local left = abs(f.x - v.x - gap) < 1
+    local right = abs(f.x + f.w - (v.x + v.w - gap)) < 1
+    if (left and right) or ((left or right) and abs(f.w - half) < 1) then
+      set_frame_xywh(w.id, f.x, v.y + gap, f.w, v.h - 2 * gap)
+    end
+  end
+end
+
+local function bottom_released(before, s)
+  if before.space ~= s.space then return false end
+  local old, v, frame = before.visible, s.visible, s.frame
+  return same_xywh(before.frame, frame.x, frame.y, frame.w, frame.h)
+    and v.y + v.h == frame.y + frame.h and old.h < v.h
+    and old.x == v.x and old.y == v.y and old.w == v.w
+end
+
+local function on_screen_changed(previous, screens)
+  local windows
+  for _, s in ipairs(screens) do
+    local before = screen_by_id(s.id, previous)
+    if before and bottom_released(before, s) then
+      local key = key_for(s.space, s.id)
+      local ws = S.spaces[key]
+      windows = windows or ssg.windows()
+      if ws and ws.layout == "bsp" then
+        arrange(key, nil, windows, screens, nil, s)
+        save()
+      elseif (ws and ws.layout or opts.layout) == "stack" then
+        for _, w in ipairs(windows) do
+          if (w.space or 0) == (s.space or 0) and managed(w) and screen_of(w, screens) == s then
+            restore_height(w, before.visible, s.visible)
+          end
+        end
+      end
+    end
+  end
+end
+
 local function on_created(w)
   if not managed(w) then return end
   local screens = ssg.screens()
@@ -1136,6 +1183,12 @@ function M.setup(options)
   ssg.on("window.closed", on_closed)
   ssg.on("window.state", on_state)
   ssg.on("window.changed", on_changed)
+  local screens = ssg.screens()
+  ssg.on("screen.changed", function()
+    local previous = screens
+    screens = ssg.screens()
+    on_screen_changed(previous, screens)
+  end)
   return M
 end
 

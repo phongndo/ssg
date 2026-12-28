@@ -70,7 +70,8 @@ ssg.version = ""
 ---@param params? table the command's parameters
 function ssg.bind(chord, action, params) end
 
----Calls `fn` with the window each time `event` happens.
+---Window hooks receive a window. The screen hook reads ssg.screens().
+---@overload fun(event: "screen.changed", fn: fun())
 ---@param event ssg.Event
 ---@param fn fun(w: ssg.Window)
 function ssg.on(event, fn) end

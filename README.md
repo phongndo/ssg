@@ -141,6 +141,7 @@ end)
 | `ssg.on("window.changed", function)` | call `function(window)` after you drag or resize a window with the mouse and let go |
 | `ssg.on("window.closed", function)` | call `function(window)`, as last seen (with its `home`, `app` and `hidden`), when a window closes or its app quits |
 | `ssg.on("window.state", function)` | call `function(window)` when it is minimized or restored, enters or leaves full screen, changes Desktop, or its app hides or shows |
+| `ssg.on("screen.changed", function)` | call `function()` when the list returned by `ssg.screens()` changes |
 | `ssg.front()` | the front app as `{ bundle_id, path, pid }`, or nil |
 | `ssg.apps()` | the running apps, most recently active first |
 | `ssg.summon(app)` | bring an app forward: a bundle id, or a table from `front()`/`apps()` |
@@ -179,6 +180,12 @@ Desktop's layout. The module is [src/config/lua/ssg/tile.lua](src/config/lua/ssg
 a module of your own beside `init.lua` loads with `require` too. The example
 config binds the rest: `tile.zoom`, `tile.cycle`, `tile.grow` and
 `tile.balance`.
+
+On macOS 27, closing an app during Mission Control can leave space reserved
+for a hidden Dock. If the bottom Dock is set to auto-hide and the space
+persists, ssg briefly shows its own Dock icon to refresh the usable area.
+`ssg.tile` restores shortened windows when the space returns. Your Dock
+preferences stay unchanged.
 
 ### Editor support
 

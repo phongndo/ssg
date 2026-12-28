@@ -84,11 +84,11 @@ class Daemon {
       std::signal(sig, SIG_IGN);
       dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, static_cast<uintptr_t>(sig), 0,
                                                         dispatch_get_main_queue());
-      dispatch_source_set_event_handler_f(source, [](void*) { CFRunLoopStop(CFRunLoopGetMain()); });
+      dispatch_source_set_event_handler_f(source, [](void*) { platform::stop_loop(); });
       dispatch_resume(source);
       signal_sources_.push_back(source);
     }
-    CFRunLoopRun();
+    platform::run_loop();
 
     for (dispatch_source_t source : signal_sources_) {
       dispatch_source_cancel(source);

@@ -21,6 +21,10 @@ namespace ssg::platform {
 // Monotonic time, as the core expects on every event.
 Time now();
 
+// Drive AppKit's display notifications without opening a window.
+void run_loop();
+void stop_loop();
+
 // Runs `fn` on the main thread's queue.
 void on_main(std::function<void()> fn);
 // Runs `fn` on the main thread at monotonic time `at`.

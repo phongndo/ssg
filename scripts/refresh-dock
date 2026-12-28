@@ -1,0 +1,51 @@
+#!/bin/bash
+# On macOS 27 a Dock item disappearing as Mission Control closes can leave
+# space reserved for a hidden Dock. AppKit then caps even an explicit AXSize
+# request. Read visibleFrame in a fresh process each time, since an existing
+# process can keep the old dimensions.
+set -euo pipefail
+
+bottom_inset() {
+  /usr/bin/osascript -l JavaScript <<'JXA'
+ObjC.import("AppKit")
+const screens = $.NSScreen.screens
+let inset = 0
+for (let i = 0; i < screens.count; ++i) {
+  const s = screens.objectAtIndex(i)
+  const bottom = s.visibleFrame.origin.y - s.frame.origin.y
+  if (bottom > s.safeAreaInsets.bottom + 1) inset = Math.max(inset, bottom)
+}
+inset
+JXA
+}
+
+edge=$(/usr/bin/defaults read com.apple.dock orientation 2>/dev/null || echo bottom)
+if [[ $edge != bottom || $(/usr/bin/defaults read com.apple.dock autohide 2>/dev/null) != 1 ]]; then
+  echo "This refresh is for an auto-hidden bottom Dock. Leaving the Dock alone."
+  exit 0
+fi
+
+before=$(bottom_inset)
+if [[ $before == 0 ]]; then
+  echo "No space reserved at the bottom of the screen."
+  exit 0
+fi
+
+# A temporary, windowless app gives the Dock a tile to add and remove.
+# This makes it publish its bounds again without changing user preferences.
+/usr/bin/osascript -l JavaScript <<'JXA'
+ObjC.import("AppKit")
+const app = $.NSApplication.sharedApplication
+if (!app.setActivationPolicy($.NSApplicationActivationPolicyRegular)) {
+  throw Error("Could not register a temporary Dock item")
+}
+app.finishLaunching
+$.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.7))
+JXA
+
+after=$(bottom_inset)
+if [[ $after != 0 ]]; then
+  echo "macOS still reserves $after points at the bottom of the screen." >&2
+  exit 1
+fi
+echo "Recovered $before points. Reapply your layout to resize any windows still short."

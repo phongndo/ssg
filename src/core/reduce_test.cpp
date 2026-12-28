@@ -90,6 +90,21 @@ TEST_CASE("start-up seeds the active-app order and loads the config") {
   CHECK(std::get<LoadConfig>(step.effects.back()).path == "/x/init.lua");
 }
 
+TEST_CASE("only changed screen snapshots call the screen hook, without a window") {
+  Harness h;
+  LuaFunction fn{1, 2};
+  h.feed(ConfigLoaded{{}, {{std::string(kScreenChanged), fn, "test"}}, h.now});
+  Screen s{1, "Built-in", {0, 0, 1728, 1117}, {0, 33, 1728, 1084}, 4};
+  h.feed(ScreensChanged{{s}, h.now});
+  CHECK(h.only<CallLua>().function == fn);
+  h.feed(ScreensChanged{{s}, h.now});
+  CHECK(h.effects.empty());
+  s.visible.h = 996;
+  h.feed(ScreensChanged{{s}, h.now});
+  CHECK_FALSE(h.only<CallLua>().window);
+  CHECK(h.state.screens.front() == s);
+}
+
 TEST_CASE("summoning a running app activates it and replies once it is in front") {
   Harness h;
   h.request(Summon{kNotion.bundle_id, ""});

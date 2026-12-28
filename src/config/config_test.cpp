@@ -247,7 +247,7 @@ TEST_CASE("the example config loads") {
   auto bindings = lua.load(SSG_EXAMPLE_CONFIG);
   REQUIRE_MESSAGE(bindings, bindings.error());
   CHECK(bindings->bindings.size() == 30);
-  CHECK(bindings->hooks.size() == 4);  // ssg.tile's
+  CHECK(bindings->hooks.size() == 5);  // ssg.tile's
 }
 
 TEST_CASE("the example config snaps the focused window with window.frame") {

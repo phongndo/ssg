@@ -369,14 +369,14 @@ std::optional<Command> try_read_command_fast(lua_State* L, std::string_view meth
   return std::nullopt;
 }
 
-// ssg.on(event, function): "window.created", "window.closed", "window.state"
-// or "window.changed".
+// ssg.on(event, function)
 std::string on(lua_State* L, Session& s) {
   if (!s.loading) return "ssg.on works only while the config loads, at its top level";
   std::string_view event = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : "";
-  if (event != kWindowCreated && event != kWindowChanged && event != kWindowClosed && event != kWindowState) {
-    return std::format("ssg.on needs an event first: \"{}\", \"{}\", \"{}\" or \"{}\"", kWindowCreated, kWindowClosed,
-                       kWindowState, kWindowChanged);
+  if (event != kWindowCreated && event != kWindowChanged && event != kWindowClosed && event != kWindowState &&
+      event != kScreenChanged) {
+    return std::format("ssg.on needs an event first: \"{}\", \"{}\", \"{}\", \"{}\" or \"{}\"", kWindowCreated,
+                       kWindowClosed, kWindowState, kWindowChanged, kScreenChanged);
   }
   if (lua_type(L, 2) != LUA_TFUNCTION) return "ssg.on needs a function second";
   s.hooks.push_back({std::string(event), keep_function(L, s, 2), where(L)});

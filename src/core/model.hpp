@@ -181,6 +181,8 @@ struct Binding {
 //   "window.changed"  you moved or resized a window with the mouse and let
 //                     go. Changes ssg made, and changes an app or a keyboard
 //                     shortcut made, do not count.
+//   "screen.changed"  the display list, its geometry or its Desktops changed.
+//                     No argument. Read the new list with ssg.screens().
 struct Hook {
   std::string event;
   LuaFunction function;
@@ -190,6 +192,7 @@ inline constexpr std::string_view kWindowCreated = "window.created";
 inline constexpr std::string_view kWindowChanged = "window.changed";
 inline constexpr std::string_view kWindowClosed = "window.closed";
 inline constexpr std::string_view kWindowState = "window.state";
+inline constexpr std::string_view kScreenChanged = "screen.changed";
 
 // ---------------------------------------------------------------------------
 // State.

@@ -623,6 +623,10 @@ struct Windows::Impl {
   id space_observer = nil;
   id wake_observer = nil;
   id activation_observer = nil;
+  id screen_observer = nil;
+  NSTimer* dock_check = nil;
+  NSTimer* dock_hide = nil;
+  bool refreshed_dock = false;
   std::set<std::uint64_t> showing;  // the Desktops on screen, as last seen
   dispatch_source_t resync = nil;
   // The kernel's word that each followed app's process has exited. NSWorkspace
@@ -655,7 +659,7 @@ struct Windows::Impl {
   // its app's queue; windows that did not change produce no hooks.
   void relist() {
     for (auto& [pid, app] : apps) app->request_listing();
-    post_screens();
+    screen_changed();
   }
 
   std::vector<Screen> screens() const {
@@ -678,11 +682,61 @@ struct Windows::Impl {
     return out;
   }
 
-  void post_screens() { post(ScreensChanged{screens(), now()}); }
+  // On macOS 27, losing a Dock tile as Mission Control closes can leave
+  // AppKit enforcing a visible Dock's height even after the Dock hides.
+  // Check again after the animation. Never toggle the user's preferences.
+  static bool dock_reserved() {
+    if (@available(macOS 27.0, *)) {
+      for (NSScreen* screen in NSScreen.screens) {
+        if (NSMinY(screen.visibleFrame) - NSMinY(screen.frame) <= screen.safeAreaInsets.bottom + 1) continue;
+        CFStringRef dock = CFSTR("com.apple.dock");
+        if (!CFPreferencesGetAppBooleanValue(CFSTR("autohide"), dock, nullptr)) return false;
+        CF<CFTypeRef> edge(CFPreferencesCopyAppValue(CFSTR("orientation"), dock));
+        return !edge || CFEqual(edge.get(), CFSTR("bottom"));
+      }
+    }
+    return false;
+  }
 
-  static void displays_changed(CGDirectDisplayID, CGDisplayChangeSummaryFlags flags, void* context) {
-    if (flags & kCGDisplayBeginConfigurationFlag) return;
-    static_cast<Impl*>(context)->post_screens();
+  void remove_dock_tile() {
+    if (!dock_hide) return;
+    [dock_hide invalidate];
+    dock_hide = nil;
+    if (![NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited]) {
+      log(Log::Level::Error, "could not remove the temporary Dock tile");
+    }
+  }
+
+  void refresh_dock() {
+    dock_check = nil;
+    if (!dock_reserved() || NSApp.activationPolicy != NSApplicationActivationPolicyProhibited) return;
+    // A temporary tile makes the Dock publish its bounds again. Do this
+    // once per stale inset, even if macOS refuses to update the bounds.
+    refreshed_dock = true;
+    if (![NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]) {
+      log(Log::Level::Error, "could not refresh the hidden Dock's reserved space");
+      return;
+    }
+    log(Log::Level::Info, "refreshing the hidden Dock's reserved space");
+    auto hide = ^(NSTimer*) {
+      remove_dock_tile();
+    };
+    dock_hide = [NSTimer scheduledTimerWithTimeInterval:0.7 repeats:NO block:hide];
+  }
+
+  void screen_changed() {
+    post(ScreensChanged{screens(), now()});
+    if (!dock_reserved()) {
+      [dock_check invalidate];
+      dock_check = nil;
+      refreshed_dock = false;
+      return;
+    }
+    if (refreshed_dock || dock_check) return;
+    auto check = ^(NSTimer*) {
+      refresh_dock();
+    };
+    dock_check = [NSTimer scheduledTimerWithTimeInterval:0.75 repeats:NO block:check];
   }
 };
 
@@ -736,21 +790,29 @@ std::unique_ptr<Windows> Windows::start(Post post) {
     raw->relist();
   });
   dispatch_resume(impl->resync);
-  CGDisplayRegisterReconfigurationCallback(&Impl::displays_changed, raw);
-  raw->post_screens();
+  raw->screen_observer =
+      [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                      object:nil
+                                                       queue:NSOperationQueue.mainQueue
+                                                  usingBlock:^(NSNotification*) {
+                                                    raw->screen_changed();
+                                                  }];
+  raw->screen_changed();
   return std::unique_ptr<Windows>(new Windows(std::move(impl)));
 }
 
 Windows::Windows(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Windows::~Windows() {
-  CGDisplayRemoveReconfigurationCallback(&Impl::displays_changed, impl_.get());
+  [NSNotificationCenter.defaultCenter removeObserver:impl_->screen_observer];
+  [impl_->dock_check invalidate];
   dispatch_source_cancel(impl_->resync);
   for (auto& [pid, source] : impl_->exits) dispatch_source_cancel(source);
   impl_->exits.clear();
   [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:impl_->space_observer];
   [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:impl_->wake_observer];
   [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:impl_->activation_observer];
+  impl_->remove_dock_tile();
   // Wait a little for each app to let go; a hung app is left behind.
   dispatch_group_t group = dispatch_group_create();
   for (auto& [pid, app] : impl_->apps) app->close(group);
