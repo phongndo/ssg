@@ -148,7 +148,7 @@ struct Server::Impl {
   int kq = -1;
   static constexpr std::uintptr_t kWakeIdent = 1;
 #else
-  int wake[2] = {-1, -1};
+  int wake_pipe[2] = {-1, -1};
 #endif
   std::thread thread;
   std::atomic<bool> stopping{false};
@@ -246,7 +246,7 @@ struct Server::Impl {
     while (!stopping.load(std::memory_order_acquire)) {
       fds.clear();
       ids.clear();
-      fds.push_back({wake[0], POLLIN, 0});
+      fds.push_back({wake_pipe[0], POLLIN, 0});
       fds.push_back({listen_fd, POLLIN, 0});
       {
         std::lock_guard lock(mutex);
@@ -266,7 +266,7 @@ struct Server::Impl {
 
       if (fds[0].revents & POLLIN) {
         char drain[64];
-        while (read(wake[0], drain, sizeof drain) > 0) {
+        while (read(wake_pipe[0], drain, sizeof drain) > 0) {
         }
         process_pending_ops();
       }
@@ -589,7 +589,7 @@ struct Server::Impl {
     (void)kevent(kq, &ev, 1, nullptr, 0, nullptr);
 #else
     char byte = 1;
-    (void)!write(wake[1], &byte, 1);
+    (void)!write(wake_pipe[1], &byte, 1);
 #endif
   }
 };
@@ -655,12 +655,12 @@ std::expected<std::unique_ptr<Server>, std::string> Server::start(const std::str
     return std::unexpected(err);
   }
 #else
-  if (pipe(impl->wake) != 0) {
+  if (pipe(impl->wake_pipe) != 0) {
     close(impl->listen_fd);
     unlink(path.c_str());
     return std::unexpected("pipe: " + errno_text());
   }
-  for (int fd : impl->wake) {
+  for (int fd : impl->wake_pipe) {
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   }
@@ -684,8 +684,8 @@ Server::~Server() {
 #ifdef __APPLE__
   close(impl_->kq);
 #else
-  close(impl_->wake[0]);
-  close(impl_->wake[1]);
+  close(impl_->wake_pipe[0]);
+  close(impl_->wake_pipe[1]);
 #endif
   unlink(impl_->path.c_str());
 }
