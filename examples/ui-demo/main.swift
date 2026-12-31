@@ -195,6 +195,12 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
       SSGMenuSymbol(item, symbol)
       return item
     }
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    let notice = paused || scenario != .ready ? statusText : ""
+    menu.addItem(
+      SSGMenuHeader(
+        "SSG Demo", version ?? "", scenario.canTile ? desk.simulation.summary : "", notice))
+    menu.addItem(.separator())
     if let notice = scenario.menuNotice {
       add(
         notice, scenario.canTile ? "exclamationmark.circle" : "accessibility", #selector(showAccess)
@@ -202,8 +208,6 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
       menu.addItem(.separator())
     }
     if scenario.canTile {
-      if paused { menu.addItem(.sectionHeader(title: "SSG Demo paused")) }
-      menu.addItem(.sectionHeader(title: desk.simulation.summary))
       add(
         paused ? "Resume SSG Demo" : "Pause SSG Demo", paused ? "play" : "pause",
         #selector(togglePause))

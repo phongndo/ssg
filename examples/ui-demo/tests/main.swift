@@ -113,8 +113,46 @@ func testFrames() -> Int {
 }
 
 @MainActor
+func testMenuHeader() {
+  let summary = "Built-in Retina Display  ·  Stack  ·  4 windows"
+  let long = String(repeating: "Long display name ", count: 15) + " · Split · 128 windows"
+  for style: NSAppearance.Name in [.aqua, .darkAqua] {
+    for (desktop, notice) in [
+      (summary, ""), (summary, "Paused"), ("", "Accessibility required"),
+      (long, "Secure Input is blocking shortcuts"),
+    ] {
+      let item = SSGMenuHeader("SSG", "1.2.3", desktop, notice)
+      guard let row = item.view else { preconditionFailure("Missing status header") }
+      row.appearance = NSAppearance(named: style)
+      let state = notice.isEmpty ? "Running" : notice
+      let label = "SSG 1.2.3, \(state)" + (desktop.isEmpty ? "" : ", \(desktop)")
+      precondition(!item.isEnabled && item.action == nil)
+      precondition(row.accessibilityLabel() == label)
+      precondition(row.autoresizingMask.contains(.width))
+      precondition(row.frame.width <= 380)
+      for extra in [0.0, 47.0] {
+        row.setFrameSize(NSSize(width: row.frame.width + extra, height: row.frame.height))
+        row.layoutSubtreeIfNeeded()
+        let labels = row.subviews.compactMap { $0 as? NSTextField }
+        for value in ["SSG", "1.2.3", state, desktop] where !value.isEmpty {
+          guard let field = labels.first(where: { $0.stringValue == value }) else {
+            preconditionFailure("Missing header field")
+          }
+          precondition(row.bounds.contains(field.frame))
+          if value != long { precondition(field.frame.width + 1 >= field.fittingSize.width) }
+          for other in labels where other !== field && !other.stringValue.isEmpty {
+            precondition(!field.frame.intersects(other.frame))
+          }
+        }
+      }
+    }
+  }
+}
+
+@MainActor
 func testNativeViews() {
   NSApplication.shared.setActivationPolicy(.prohibited)
+  testMenuHeader()
   let path =
     "~/Library/Application Support/" + String(repeating: "Long name/", count: 8) + "ssg.app"
   for step: SSGAccessStep in [.start, .waiting, .help] {

@@ -80,7 +80,7 @@ Each release file has a [build provenance attestation](https://docs.github.com/e
 which ties it to this repository's release workflow:
 
 ```sh
-gh attestation verify ssg-v0.2.1-macos-universal.tar.gz --repo phongndo/ssg
+gh attestation verify ssg-v0.2.2-macos-universal.tar.gz --repo phongndo/ssg
 ```
 
 ssg is signed, but not notarized by Apple. The installs above are not affected; if
@@ -198,8 +198,9 @@ config binds the rest: `tile.zoom`, `tile.cycle`, `tile.grow` and
 
 ### Menu bar and pause
 
-Open the SSG icon to see the display, current layout and managed window
-count. Choose **Layout** to switch between Stack, Split and Scroll.
+Click the menu bar icon to see SSG’s version and status, the active display,
+current layout and managed window count. The menu follows your Mac’s light
+or dark appearance. Choose **Layout** to switch between Stack, Split and Scroll.
 **Undo Layout Change** and **Redo Layout Change** use the same per-Desktop
 history as Lua. Layout controls appear when your config calls `tile.setup`.
 **Inspect Focused Window…** shows the window's app, placement, size and

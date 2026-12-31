@@ -3,6 +3,16 @@
 What changed in each release, for people who use ssg. The release workflow
 publishes a version's section as its release notes.
 
+## 0.2.2
+
+Fixed a bug that could show a light SSG menu in Dark Mode. The menu now
+follows your Mac’s appearance and keeps the menu bar icon selected while
+it’s open.
+
+The new header shows the SSG icon, version and status alongside the
+display, layout and window count. It also reports paused shortcuts or
+missing Accessibility access.
+
 ## 0.2.1
 
 Removed the white outlines around focused windows and drag targets to

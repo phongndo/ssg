@@ -3,6 +3,7 @@
 #include <format>
 #include <utility>
 
+#import "platform/menu_header.h"
 #import "platform/menu_icon.h"
 #include "platform/status.hpp"
 
@@ -123,6 +124,9 @@ NSView* inspector_view(const Inspection& info) {
 }
 
 - (void)stop {
+  _opening = false;
+  [_item.menu cancelTrackingWithoutAnimation];
+  _item.menu = nil;
   _item.button.target = nil;
   [NSStatusBar.systemStatusBar removeStatusItem:_item];
   [self dismissInspection];
@@ -162,8 +166,8 @@ NSView* inspector_view(const Inspection& info) {
     if (symbol) SSGMenuSymbol(entry, symbol);
     return entry;
   };
-  if (!status.notice.empty()) [menu addItem:[NSMenuItem sectionHeaderWithTitle:text(status.notice)]];
-  if (!status.desktop.empty()) [menu addItem:[NSMenuItem sectionHeaderWithTitle:text(status.desktop)]];
+  [menu addItem:SSGMenuHeader(@"SSG", @SSG_VERSION, text(status.desktop), text(status.notice))];
+  [menu addItem:NSMenuItem.separatorItem];
   if (!status.access)
     item(menu, NSLocalizedString(@"Set Up Accessibility…", @"SSG menu and inspector"), MenuAction::Access,
          @"accessibility");
@@ -207,13 +211,18 @@ NSView* inspector_view(const Inspection& info) {
 
 - (void)show:(const MenuState&)status {
   if (!_opening) return;
-  _opening = false;
   NSMenu* menu = [self menuForStatus:status];
-  NSStatusBarButton* button = _item.button;
-  [button highlight:YES];
-  NSPoint anchor = NSMakePoint(0, button.isFlipped ? NSMaxY(button.bounds) : NSMinY(button.bounds));
-  [menu popUpMenuPositioningItem:nil atLocation:anchor inView:button];
-  [button highlight:NO];
+  // AppKit tracks an attached menu with the system appearance and the
+  // selected status icon. Attach only for tracking so each click gets a
+  // fresh Lua snapshot. Start outside the dispatch callback so the main
+  // queue can still process shortcuts and window events while it's open.
+  [NSRunLoop.mainRunLoop performBlock:^{
+    if (!self->_opening) return;
+    self->_item.menu = menu;
+    [self->_item.button performClick:nil];
+    self->_item.menu = nil;
+    self->_opening = false;
+  }];
 }
 
 - (void)showPanel:(NSView*)view title:(NSString*)title {

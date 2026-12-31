@@ -22,6 +22,9 @@ from other window managers.
   same commands. The optional status menu calls the same Lua layout
   functions and shows a read-only inspector. It never rewrites the file.
   A slow Lua callback leaves pause and reload available after 100 ms.
+  Each click requests a fresh layout snapshot. During menu tracking,
+  AppKit owns the attached `NSStatusItem.menu` and applies the system
+  appearance even when the menu bar has a different tint.
   `--no-menu` and `--listen-only` omit the menu.
 - **One native binary.** The core is C++23. Objective-C++ under
   `src/platform/` connects AppKit, NSWorkspace, window observations,

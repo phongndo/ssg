@@ -7,11 +7,13 @@ mkdir -p "$out"
 tmp=$(mktemp -d "$out/stage.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 target="$(uname -m)-apple-macosx14.0"
-xcrun clang++ -target "$target" -fobjc-arc -c src/platform/access_view.mm -o "$tmp/access_view.o"
+for view in access_view menu_header; do
+  xcrun clang++ -target "$target" -fobjc-arc -c "src/platform/$view.mm" -o "$tmp/$view.o"
+done
 if [[ ${1:-} == --test ]]; then
   xcrun swiftc -lc++ -swift-version 6 -warnings-as-errors -target "$target" \
     -import-objc-header examples/ui-demo/Bridge.h examples/ui-demo/Simulation.swift \
-    examples/ui-demo/tests/main.swift "$tmp/access_view.o" -o "$tmp/simulation-tests"
+    examples/ui-demo/tests/main.swift "$tmp/access_view.o" "$tmp/menu_header.o" -o "$tmp/simulation-tests"
   "$tmp/simulation-tests"
   exit
 fi
@@ -29,7 +31,7 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>SSGDemo</string>
   <key>CFBundleIconFile</key><string>ssg.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.1-demo</string>
+  <key>CFBundleShortVersionString</key><string>0.2.2-demo</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -43,7 +45,7 @@ if xcrun --find actool >/dev/null 2>&1; then
   plutil -insert NSAccentColorName -string AccentColor "$app/Contents/Info.plist"
 fi
 xcrun swiftc -lc++ -swift-version 6 -O -warnings-as-errors -target "$target" \
-  -import-objc-header examples/ui-demo/Bridge.h examples/ui-demo/*.swift "$tmp/access_view.o" \
+  -import-objc-header examples/ui-demo/Bridge.h examples/ui-demo/*.swift "$tmp/access_view.o" "$tmp/menu_header.o" \
   -o "$app/Contents/MacOS/SSGDemo"
 codesign --force --sign - --options runtime --timestamp=none "$app"
 codesign --verify --strict "$app"

@@ -40,12 +40,14 @@ TEST_CASE("desktop menu shows the active display and layout without enabling blo
   CHECK_FALSE(menu_state(s, s.caps, &tiles, true).inspect);
   CHECK(menu_state(s, s.caps, nullptr, false).layout.empty());
   s.paused = true;
+  CHECK(status().notice == "Paused");
   CHECK_FALSE(status().editable);
   CHECK_FALSE(status().undo);
   CHECK(status().inspect);
   s.caps.accessibility = false;
   CHECK_FALSE(status().inspect);
-  CHECK_FALSE(status().notice.empty());
+  CHECK(status().notice == "Accessibility required");
+  CHECK(status().layout.empty());
 }
 
 TEST_CASE("focused lookup can inspect ignored dialogs but never a stale owner") {

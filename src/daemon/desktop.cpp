@@ -80,7 +80,7 @@ platform::MenuState menu_state(const State& state, const Capabilities& caps, con
   else if (!state.config.loaded)
     status.notice = "Loading configuration…";
   else if (state.paused)
-    status.notice = "SSG paused";
+    status.notice = "Paused";
   else if (transitioning)
     status.notice = "Switching desktops…";
   else if (!caps.event_tap)
