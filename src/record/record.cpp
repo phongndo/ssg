@@ -130,6 +130,24 @@ void write_redacted_window(JsonWriter& w, const Window& win) {
   w.boolean(win.fullscreen);
   w.lit(R"(,"space":)");
   w.integer(win.space);
+  if (win.generation) {
+    w.lit(R"(,"generation":)");
+    w.integer(win.generation);
+  }
+  if (!win.subrole.empty()) {
+    w.lit(R"(,"subrole":)");
+    w.string(win.subrole);
+  }
+  if (win.min_w != 0 || win.min_h != 0 || win.max_w != 0 || win.max_h != 0) {
+    w.lit(R"(,"min_w":)");
+    w.number(win.min_w);
+    w.lit(R"(,"min_h":)");
+    w.number(win.min_h);
+    w.lit(R"(,"max_w":)");
+    w.number(win.max_w);
+    w.lit(R"(,"max_h":)");
+    w.number(win.max_h);
+  }
   w.ch('}');
 }
 
@@ -144,6 +162,10 @@ void write_screen(JsonWriter& w, const Screen& s) {
   write_rect(w, s.visible);
   w.lit(R"(,"space":)");
   w.integer(s.space);
+  if (!s.uuid.empty()) {
+    w.lit(R"(,"uuid":)");
+    w.string(s.uuid);
+  }
   w.ch('}');
 }
 
@@ -162,6 +184,7 @@ void write_capabilities(JsonWriter& w, const Capabilities& c) {
   w.boolean(c.under_launchd);
   w.lit(R"(,"permission_owner":)");
   w.string(c.permission_owner);
+  if (c.listen_only) w.lit(R"(,"listen_only":true)");
   w.ch('}');
 }
 
@@ -190,6 +213,10 @@ void write_redacted_command(JsonWriter& w, const Command& cmd) {
         } else if constexpr (std::is_same_v<T, WindowFocus>) {
           w.lit(R"({"method":"window.focus","id":)");
           w.integer(c.id);
+          if (c.generation) {
+            w.lit(R"(,"generation":)");
+            w.integer(c.generation);
+          }
           w.ch('}');
         } else if constexpr (std::is_same_v<T, WindowFrame>) {
           w.lit(R"({"method":"window.frame","id":)");
@@ -202,6 +229,10 @@ void write_redacted_command(JsonWriter& w, const Command& cmd) {
           w.number(c.w);
           w.lit(R"(,"h":)");
           w.number(c.h);
+          if (c.generation) {
+            w.lit(R"(,"generation":)");
+            w.integer(c.generation);
+          }
           w.ch('}');
         } else if constexpr (std::is_same_v<T, WaitFront>) {
           w.lit(R"({"method":"wait.front","app":)");
@@ -217,6 +248,10 @@ void write_redacted_command(JsonWriter& w, const Command& cmd) {
           w.lit(R"({"method":"reload"})");
         } else if constexpr (std::is_same_v<T, Doctor>) {
           w.lit(R"({"method":"doctor"})");
+        } else if constexpr (std::is_same_v<T, Apply> || std::is_same_v<T, Subscribe> || std::is_same_v<T, Sync> ||
+                             std::is_same_v<T, Explain> || std::is_same_v<T, Pause> || std::is_same_v<T, Resume> ||
+                             std::is_same_v<T, Toggle>) {
+          w.raw(glz::write_json(cmd).value());
         } else if constexpr (std::is_same_v<T, StoreSet>) {
           w.lit(R"({"method":"store.set","key":)");
           w.string(c.key);
@@ -331,7 +366,11 @@ struct FastReader {
     }
     return rect(w.frame) && lit(R"(,"standard":)") && boolean(w.standard) && lit(R"(,"minimized":)") &&
            boolean(w.minimized) && lit(R"(,"fullscreen":)") && boolean(w.fullscreen) && lit(R"(,"space":)") &&
-           integer(w.space) && ch('}');
+           integer(w.space) && (!lit(R"(,"generation":)") || integer(w.generation)) &&
+           (!lit(R"(,"subrole":)") || simple_string(w.subrole)) &&
+           (!lit(R"(,"min_w":)") || (number(w.min_w) && lit(R"(,"min_h":)") && number(w.min_h) && lit(R"(,"max_w":)") &&
+                                     number(w.max_w) && lit(R"(,"max_h":)") && number(w.max_h))) &&
+           ch('}');
   }
 
   bool running_app(RunningApp& a) {
@@ -343,13 +382,14 @@ struct FastReader {
     return lit(R"({"accessibility":)") && boolean(c.accessibility) && lit(R"(,"event_tap":)") && boolean(c.event_tap) &&
            lit(R"(,"secure_input":)") && boolean(c.secure_input) && lit(R"(,"skylight_front":)") &&
            boolean(c.skylight_front) && lit(R"(,"spaces":)") && boolean(c.spaces) && lit(R"(,"under_launchd":)") &&
-           boolean(c.under_launchd) && lit(R"(,"permission_owner":)") && simple_string(c.permission_owner) && ch('}');
+           boolean(c.under_launchd) && lit(R"(,"permission_owner":)") && simple_string(c.permission_owner) &&
+           (!lit(R"(,"listen_only":)") || boolean(c.listen_only)) && ch('}');
   }
 
   bool screen(Screen& s) {
     return lit(R"({"id":)") && integer(s.id) && lit(R"(,"name":)") && simple_string(s.name) && lit(R"(,"frame":)") &&
            rect(s.frame) && lit(R"(,"visible":)") && rect(s.visible) && lit(R"(,"space":)") && integer(s.space) &&
-           ch('}');
+           (!lit(R"(,"uuid":)") || simple_string(s.uuid)) && ch('}');
   }
 
   bool chord(Chord& c) noexcept {
@@ -397,7 +437,8 @@ struct FastReader {
     if (m == "window.frame") {
       WindowFrame c;
       if (!lit(R"(,"id":)") || !integer(c.id) || !lit(R"(,"x":)") || !number(c.x) || !lit(R"(,"y":)") || !number(c.y) ||
-          !lit(R"(,"w":)") || !number(c.w) || !lit(R"(,"h":)") || !number(c.h) || !ch('}')) {
+          !lit(R"(,"w":)") || !number(c.w) || !lit(R"(,"h":)") || !number(c.h) ||
+          (lit(R"(,"generation":)") && !integer(c.generation)) || !ch('}')) {
         return false;
       }
       cmd = c;
@@ -405,7 +446,8 @@ struct FastReader {
     }
     if (m == "window.focus") {
       WindowFocus c;
-      if (!lit(R"(,"id":)") || !integer(c.id) || !ch('}')) return false;
+      if (!lit(R"(,"id":)") || !integer(c.id) || (lit(R"(,"generation":)") && !integer(c.generation)) || !ch('}'))
+        return false;
       cmd = c;
       return true;
     }
@@ -498,6 +540,15 @@ std::optional<Event> try_fast_parse(int idx, std::string_view text) {
           if (!r.ch(',')) return std::nullopt;
         }
       }
+      if (r.lit(R"(,"unconfirmed":[)") && !r.ch(']')) {
+        while (true) {
+          WindowId wid = 0;
+          if (!r.integer(wid)) return std::nullopt;
+          e.unconfirmed.push_back(wid);
+          if (r.ch(']')) break;
+          if (!r.ch(',')) return std::nullopt;
+        }
+      }
       if (r.ch('}') && r.at_end()) return Event(std::in_place_index<5>, std::move(e));
       return std::nullopt;
     }
@@ -548,7 +599,8 @@ std::optional<Event> try_fast_parse(int idx, std::string_view text) {
           if (!r.ch(',')) return std::nullopt;
         }
       }
-      if (r.lit(R"(,"at":)") && r.time(e.at) && r.ch('}') && r.at_end()) {
+      if (r.lit(R"(,"at":)") && r.time(e.at) && (!r.lit(R"(,"force_reflow":)") || r.boolean(e.force_reflow)) &&
+          r.ch('}') && r.at_end()) {
         return Event(std::in_place_index<11>, std::move(e));
       }
       return std::nullopt;
@@ -758,6 +810,13 @@ std::string line(const Event& event) {
             if (i > 0) w.ch(',');
             w.integer(e.elsewhere[i]);
           }
+          if (!e.unconfirmed.empty()) {
+            w.lit(R"(],"unconfirmed":[)");
+            for (std::size_t i = 0; i < e.unconfirmed.size(); ++i) {
+              if (i > 0) w.ch(',');
+              w.integer(e.unconfirmed[i]);
+            }
+          }
           w.lit("]}");
           return w.take();
         } else if constexpr (std::is_same_v<T, WindowUpdated>) {
@@ -774,6 +833,10 @@ std::string line(const Event& event) {
           w.integer(e.pid);
           w.lit(R"(,"id":)");
           w.integer(e.id);
+          w.lit(R"(,"seq":)");
+          w.integer(e.seq);
+          w.lit(R"(,"generation":)");
+          w.integer(e.generation);
           w.lit(R"(,"at":)");
           w.integer(e.at.count());
           w.ch('}');
@@ -827,6 +890,7 @@ std::string line(const Event& event) {
           }
           w.lit(R"(],"at":)");
           w.integer(e.at.count());
+          if (e.force_reflow) w.lit(R"(,"force_reflow":true)");
           w.ch('}');
           return w.take();
         } else if constexpr (std::is_same_v<T, LaunchFailed>) {

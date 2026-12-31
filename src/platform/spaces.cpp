@@ -12,6 +12,7 @@ namespace {
 
 using MainConnection = int (*)();
 using SpacesForWindows = CFArrayRef (*)(int connection, int mask, CFArrayRef windows);
+using DisplayAnimating = bool (*)(int connection, CFStringRef display);
 using DisplayCurrentSpace = std::uint64_t (*)(int connection, CFStringRef display);
 using ActiveSpace = std::uint64_t (*)(int connection);
 using WindowOwner = CGError (*)(int connection, std::uint32_t window, int* owner_cid);
@@ -19,6 +20,7 @@ using WindowOwner = CGError (*)(int connection, std::uint32_t window, int* owner
 struct SkyLight {
   MainConnection connection = nullptr;
   SpacesForWindows spaces_for_windows = nullptr;
+  DisplayAnimating display_animating = nullptr;
   DisplayCurrentSpace display_current_space = nullptr;
   ActiveSpace active_space = nullptr;
   WindowOwner window_owner = nullptr;
@@ -34,6 +36,7 @@ const SkyLight& skylight() {
     if (!lib) return s;
     s.connection = reinterpret_cast<MainConnection>(dlsym(lib, "SLSMainConnectionID"));
     s.spaces_for_windows = reinterpret_cast<SpacesForWindows>(dlsym(lib, "SLSCopySpacesForWindows"));
+    s.display_animating = reinterpret_cast<DisplayAnimating>(dlsym(lib, "SLSManagedDisplayIsAnimating"));
     s.display_current_space = reinterpret_cast<DisplayCurrentSpace>(dlsym(lib, "SLSManagedDisplayGetCurrentSpace"));
     s.active_space = reinterpret_cast<ActiveSpace>(dlsym(lib, "SLSGetActiveSpace"));
     s.window_owner = reinterpret_cast<WindowOwner>(dlsym(lib, "SLSGetWindowOwner"));
@@ -54,6 +57,7 @@ struct DisplayCache {
 
   std::mutex mu;
   std::atomic<bool> dirty{true};
+  std::atomic<bool> reconfiguring{false};
   std::vector<Entry> entries;
 
   DisplayCache() { CGDisplayRegisterReconfigurationCallback(&DisplayCache::on_reconfig, this); }
@@ -67,8 +71,13 @@ struct DisplayCache {
   DisplayCache& operator=(const DisplayCache&) = delete;
 
   static void on_reconfig(CGDirectDisplayID, CGDisplayChangeSummaryFlags flags, void* ctx) {
-    if (flags & kCGDisplayBeginConfigurationFlag) return;
-    static_cast<DisplayCache*>(ctx)->dirty.store(true, std::memory_order_release);
+    auto& cache = *static_cast<DisplayCache*>(ctx);
+    if (flags & kCGDisplayBeginConfigurationFlag) {
+      cache.reconfiguring = true;
+      return;
+    }
+    cache.dirty.store(true, std::memory_order_release);
+    cache.reconfiguring = false;
   }
 
   void clear_unlocked() {
@@ -116,6 +125,19 @@ constexpr int kAllSpaces = 0x7;
 
 bool available() {
   return skylight().ok();
+}
+
+bool animating() {
+  const SkyLight& sl = skylight();
+  auto& cache = display_cache();
+  if (cache.reconfiguring) return true;
+  if (!sl.cid || !sl.display_animating) return false;
+  std::lock_guard lock(cache.mu);
+  cache.ensure_fresh_unlocked();
+  for (const auto& e : cache.entries) {
+    if (sl.display_animating(sl.cid, e.uuid)) return true;
+  }
+  return false;
 }
 
 std::uint64_t of_window(std::uint32_t window) {

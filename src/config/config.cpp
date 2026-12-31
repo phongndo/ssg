@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -28,11 +29,13 @@
 #include <memory>
 #include <utility>
 
+#include "core/plan.hpp"
 #include "core/text.hpp"
 #include "proto/proto.hpp"
 
 namespace ssg::config {
 
+extern const std::string_view kPlanLua;
 extern const std::string_view kTileLua;  // lua/ssg/tile.lua, embedded at build time
 namespace {
 
@@ -53,22 +56,46 @@ struct WindowTemplate {
   Table* table = nullptr;
   std::uint8_t id = 0, pid = 0, app = 0, space = 0, title = 0, frame = 0, home = 0;
   std::uint8_t standard = 0, minimized = 0, fullscreen = 0, focused = 0, hidden = 0;
+  std::uint8_t generation = 0, subrole = 0, min_w = 0, min_h = 0, max_w = 0, max_h = 0;
 };
 
 struct ScreenTemplate {
   Table* table = nullptr;
-  std::uint8_t id = 0, name = 0, frame = 0, visible = 0, space = 0;
+  std::uint8_t id = 0, name = 0, frame = 0, visible = 0, space = 0, uuid = 0;
 };
 
 // A function bound to a key may issue at most this many commands per call.
-constexpr std::size_t kMaxCommands = 256;  // a layout sets one frame per window
+// Leave room for a focus change and store.set after a full listing.
+constexpr std::size_t kMaxLayoutWindows = 4 * kMaxWindowsPerApp;
 
 // One config's Lua state and what the functions ssg gives it need. Stored in
 // LUA_EXTRASPACE right before the lua_State pointer for O(1) access without
 // registry or upvalue lookups.
 struct Session {
+  Batch batch;
   std::uint64_t generation = 0;
   const World* world = nullptr;  // set while Lua runs
+  // Build once for large layouts. Small or single-window calls can scan
+  // directly, without allocations or extra work on the main queue.
+  using Location = std::pair<WindowId, std::size_t>;
+  std::vector<Location> locations;
+  std::uint64_t indexed_batch = 0;
+
+  const Window* lookup(const World& view, WindowId id, bool many) {
+    const auto& windows = view.windows;
+    if (many && windows.size() >= 64 && locations.empty()) {
+      locations.reserve(windows.size());
+      for (std::size_t i = 0; i < windows.size(); ++i) locations.emplace_back(windows[i].id, i);
+      std::ranges::sort(locations, {}, &Location::first);
+    }
+    if (!locations.empty()) {
+      auto it = std::ranges::lower_bound(locations, id, {}, &Location::first);
+      if (it != locations.end() && it->first == id && it->second < windows.size() && windows[it->second].id == id)
+        return &windows[it->second];
+    }
+    auto it = std::ranges::find(windows, id, &Window::id);
+    return it == windows.end() ? nullptr : &*it;
+  }
   // Pre-built template tables (pinned in LUA_REGISTRYINDEX under kTemplatesTag)
   // for O(1) memcpy cloning of Rect, Window, and Screen tables.
   Table* functions_table = nullptr;
@@ -79,6 +106,7 @@ struct Session {
   bool loading = false;
   std::vector<Binding> bindings;
   std::vector<Hook> hooks;
+  std::optional<HighlightStyle> highlight;
   // While a bound function runs: the commands it issues.
   std::vector<Command>* commands = nullptr;
   // While Lua runs: when to stop it, and what to say (formatted lazily on overtime).
@@ -233,6 +261,11 @@ std::optional<Command> try_read_command_fast(lua_State* L, std::string_view meth
     out = static_cast<std::uint32_t>(iv);
     return true;
   };
+  auto read_u64 = [](const TValue* v, std::uint64_t& out) noexcept {
+    if (!ttisinteger(v) || ivalue(v) < 0) return false;
+    out = static_cast<std::uint64_t>(ivalue(v));
+    return true;
+  };
   auto read_finite = [](const TValue* v, double& out) noexcept -> bool {
     double dv = 0;
     if (ttisinteger(v)) {
@@ -267,6 +300,8 @@ std::optional<Command> try_read_command_fast(lua_State* L, std::string_view meth
       bool ok = false;
       if (key == "id") {
         ok = read_u32(v, cmd.id);
+      } else if (key == "generation") {
+        ok = read_u64(v, cmd.generation);
       } else if (key == "x") {
         ok = read_finite(v, cmd.x);
       } else if (key == "y") {
@@ -319,10 +354,66 @@ std::optional<Command> try_read_command_fast(lua_State* L, std::string_view meth
       if (!keyisshrstr(n)) return std::nullopt;
       const TString* ks = keystrval(n);
       std::string_view key(getstr(ks), ks->shrlen);
-      if (key != "id" || !read_u32(v, cmd.id)) return std::nullopt;
+      if (key == "id") {
+        if (!read_u32(v, cmd.id)) return std::nullopt;
+      } else if (key == "generation") {
+        if (!read_u64(v, cmd.generation)) return std::nullopt;
+      } else
+        return std::nullopt;
     }
     if (cmd.id == 0) return std::nullopt;
     return Command{cmd};
+  }
+
+  if (method == "apply") {
+    if (!t || !lua_checkstack(L, 3)) return std::nullopt;
+    // Read the builder's dense array directly. Reuse the same checks as
+    // window.frame and window.focus. Unusual inputs go through the normal
+    // protocol parser for its field-specific diagnostics.
+    Apply plan;
+    auto row = [&](const TValue* value, std::string_view name) {
+      setobj2s(L, L->top.p, value);
+      ++L->top.p;
+      auto command = try_read_command_fast(L, name, lua_gettop(L));
+      lua_pop(L, 1);
+      return command;
+    };
+    const auto size = static_cast<std::size_t>(allocsizenode(t));
+    for (std::size_t i = 0; i < size; ++i) {
+      const auto* n = &t->node[i];
+      const auto* value = gval(n);
+      if (isempty(value)) continue;
+      if (!keyisshrstr(n)) return std::nullopt;
+      const auto* key = keystrval(n);
+      std::string_view field(getstr(key), key->shrlen);
+      if (field == "revision") {
+        if (!read_u64(value, plan.revision)) return std::nullopt;
+      } else if (field == "dry_run" && ttisboolean(value)) {
+        plan.dry_run = ttistrue(value);
+      } else if (field == "focus" && ttistable(value)) {
+        auto focus = row(value, "window.focus");
+        if (!focus) return std::nullopt;
+        plan.focus = std::get<WindowFocus>(*focus);
+      } else if (field == "frames" && ttistable(value)) {
+        auto* frames = hvalue(value);
+        auto count = luaH_getn(frames);
+        if (count > kMaxPlanFrames) return std::nullopt;
+        // A canonical sequence has no fields beyond its array part.
+        if (count > luaH_realasize(frames)) return std::nullopt;
+        for (unsigned j = 0; j < allocsizenode(frames); ++j)
+          if (!isempty(gval(&frames->node[j]))) return std::nullopt;
+        plan.frames.reserve(count);
+        for (unsigned j = 0; j < count; ++j) {
+          if (!ttistable(&frames->array[j])) return std::nullopt;
+          auto frame = row(&frames->array[j], "window.frame");
+          if (!frame) return std::nullopt;
+          plan.frames.push_back(std::get<WindowFrame>(*frame));
+        }
+      } else
+        return std::nullopt;
+    }
+    if (plan.frames.empty() && !plan.focus) return std::nullopt;
+    return Command{std::move(plan)};
   }
 
   if (method == "summon") {
@@ -367,6 +458,52 @@ std::optional<Command> try_read_command_fast(lua_State* L, std::string_view meth
   }
 
   return std::nullopt;
+}
+
+// ssg.highlight(true | false | { color = "#ffffff", width = 2, radius = 12 })
+std::string highlight(lua_State* L, Session& s) {
+  if (!s.loading) return "ssg.highlight works only while the config loads, at its top level";
+  if (lua_gettop(L) != 1) return "ssg.highlight takes one boolean or a table of options";
+  if (lua_type(L, 1) == LUA_TBOOLEAN) {
+    if (lua_toboolean(L, 1))
+      s.highlight.emplace();
+    else
+      s.highlight.reset();
+    return {};
+  }
+  if (lua_type(L, 1) != LUA_TTABLE) return "ssg.highlight needs a boolean or a table of options";
+  HighlightStyle style;
+  lua_pushnil(L);
+  while (lua_next(L, 1)) {
+    if (lua_type(L, -2) != LUA_TSTRING) return "ssg.highlight options need named keys";
+    std::string_view key(lua_tostring(L, -2), lua_rawlen(L, -2));
+    if (key == "color") {
+      if (lua_type(L, -1) != LUA_TSTRING || lua_rawlen(L, -1) != 7) return "ssg.highlight color must be #RRGGBB";
+      const char* color = lua_tostring(L, -1);
+      auto result = std::from_chars(color + 1, color + 7, style.color, 16);
+      if (*color != '#' || result.ec != std::errc{} || result.ptr != color + 7)
+        return "ssg.highlight color must be #RRGGBB";
+    } else if (key == "width" || key == "radius") {
+      if (lua_type(L, -1) != LUA_TNUMBER) return std::format("ssg.highlight {} must be a number", key);
+      double value = lua_tonumber(L, -1);
+      if (key == "width") {
+        if (!(value >= 0.5 && value <= 12)) return "ssg.highlight width must be between 0.5 and 12 points";
+        style.width = value;
+      } else {
+        if (!(value >= 0 && value <= 64)) return "ssg.highlight radius must be between 0 and 64 points";
+        style.radius = value;
+      }
+    } else {
+      return std::format("unknown ssg.highlight option '{}'", key);
+    }
+    lua_pop(L, 1);
+  }
+  s.highlight = style;
+  return {};
+}
+
+int l_highlight(lua_State* L) {
+  return finish(L, highlight(L, session(L)));
 }
 
 // ssg.on(event, function)
@@ -452,10 +589,27 @@ std::string field(lua_State* L, int index, const char* name) {
   return out;
 }
 
-// Queues a command a key's function issued, up to kMaxCommands per call.
+// One bounded command per visible window, plus a focus and layout save.
 std::string issue(Session& s, Command command) {
-  if (s.commands->size() >= kMaxCommands) {
-    return std::format("a function bound to a key can issue at most {} commands", kMaxCommands);
+  const auto limit = std::clamp(s.world->windows.size(), kMaxWindowsPerApp, kMaxLayoutWindows) + 2;
+  if (s.commands->size() >= limit) {
+    return std::format("a function bound to a key can issue at most {} commands", limit);
+  }
+  // Commands may wait behind another callback. Bind IDs to this snapshot
+  // before the main queue can reuse one for another app or lifetime.
+  auto pin = [&](auto& c) {
+    const Window* it = s.lookup(*s.world, c.id, s.commands->size() >= 8 || std::holds_alternative<Apply>(command));
+    if (!it || (c.generation && c.generation != it->generation)) return false;
+    c.generation = it->generation;
+    return true;
+  };
+  if (auto* frame = std::get_if<WindowFrame>(&command); frame && !pin(*frame)) return "window.frame: stale window";
+  if (auto* focus = std::get_if<WindowFocus>(&command); focus && !pin(*focus)) return "window.focus: stale window";
+  if (auto* plan = std::get_if<Apply>(&command)) {
+    if (!plan->revision) plan->revision = layout_revision(s.world->windows, s.world->screens, s.world->apps);
+    for (auto& row : plan->frames)
+      if (!pin(row)) return "apply: stale window";
+    if (plan->focus && !pin(*plan->focus)) return "apply: stale focus";
   }
   s.commands->push_back(std::move(command));
   return {};
@@ -510,6 +664,22 @@ std::string run(lua_State* L, Session& s) {
   if (!command) return command.error().message;
   if (!keyable(*command)) return std::format("{} answers a client, so a function cannot run it", method_name(*command));
   return issue(s, std::move(*command));
+}
+
+int l_batch(lua_State* L) {
+  const auto& b = session(L).batch;
+  if (!b.id) return 0;
+  lua_pushinteger(L, static_cast<lua_Integer>(b.id));
+  lua_pushinteger(L, static_cast<lua_Integer>(b.index));
+  lua_pushinteger(L, static_cast<lua_Integer>(b.count));
+  return 3;
+}
+
+int l_revision(lua_State* L) {
+  const auto* world = session(L).world;
+  if (!world) return 0;
+  lua_pushinteger(L, static_cast<lua_Integer>(layout_revision(world->windows, world->screens, world->apps)));
+  return 1;
 }
 
 int l_run(lua_State* L) {
@@ -580,10 +750,10 @@ void init_templates(lua_State* L, Session& s) {
   s.rect_tmpl = {rt, find_slot(rt, "x"), find_slot(rt, "y"), find_slot(rt, "w"), find_slot(rt, "h")};
   lua_rawseti(L, -2, 1);
 
-  // 2. Window template: 12 keys
-  lua_createtable(L, 0, 12);
+  // 2. Window template: 18 keys
+  lua_createtable(L, 0, 18);
   for (const char* k : {"id", "pid", "app", "space", "title", "frame", "home", "standard", "minimized", "fullscreen",
-                        "focused", "hidden"}) {
+                        "focused", "hidden", "generation", "subrole", "min_w", "min_h", "max_w", "max_h"}) {
     lua_pushinteger(L, 0);
     lua_setfield(L, -2, k);
   }
@@ -600,12 +770,18 @@ void init_templates(lua_State* L, Session& s) {
                 find_slot(wt, "minimized"),
                 find_slot(wt, "fullscreen"),
                 find_slot(wt, "focused"),
-                find_slot(wt, "hidden")};
+                find_slot(wt, "hidden"),
+                find_slot(wt, "generation"),
+                find_slot(wt, "subrole"),
+                find_slot(wt, "min_w"),
+                find_slot(wt, "min_h"),
+                find_slot(wt, "max_w"),
+                find_slot(wt, "max_h")};
   lua_rawseti(L, -2, 2);
 
-  // 3. Screen template: 5 keys
-  lua_createtable(L, 0, 5);
-  for (const char* k : {"id", "name", "frame", "visible", "space"}) {
+  // 3. Screen template: 6 keys
+  lua_createtable(L, 0, 6);
+  for (const char* k : {"id", "name", "frame", "visible", "space", "uuid"}) {
     lua_pushinteger(L, 0);
     lua_setfield(L, -2, k);
   }
@@ -615,7 +791,8 @@ void init_templates(lua_State* L, Session& s) {
                    find_slot(st, "name"),
                    find_slot(st, "frame"),
                    find_slot(st, "visible"),
-                   find_slot(st, "space")};
+                   find_slot(st, "space"),
+                   find_slot(st, "uuid")};
   lua_rawseti(L, -2, 3);
 
   lua_rawsetp(L, LUA_REGISTRYINDEX, &kTemplatesTag);
@@ -679,7 +856,14 @@ Table* push_window_fast(lua_State* L, const Session& s, const Window& w, const R
     ++pops;
   }
 
+  TString* subrole = luaS_newlstr(L, w.subrole.data(), w.subrole.size());
   Node* nodes = t->node;
+  setsvalue2n(L, &nodes[tmpl.subrole].i_val, subrole);
+  setivalue(&nodes[tmpl.generation].i_val, static_cast<lua_Integer>(w.generation));
+  setfltvalue(&nodes[tmpl.min_w].i_val, w.min_w);
+  setfltvalue(&nodes[tmpl.min_h].i_val, w.min_h);
+  setfltvalue(&nodes[tmpl.max_w].i_val, w.max_w);
+  setfltvalue(&nodes[tmpl.max_h].i_val, w.max_h);
   setivalue(&nodes[tmpl.id].i_val, static_cast<lua_Integer>(w.id));
   setivalue(&nodes[tmpl.pid].i_val, static_cast<lua_Integer>(w.pid));
   if (resolved_app) {
@@ -885,7 +1069,9 @@ int l_screens(lua_State* L) {
     TString* name_ts = luaS_newlstr(L, sc.name.data(), sc.name.size());
     setsvalue2s(L, L->top.p, name_ts);
     L->top.p++;
+    TString* uuid = luaS_newlstr(L, sc.uuid.data(), sc.uuid.size());
     Node* nodes = st->node;
+    setsvalue2n(L, &nodes[tmpl.uuid].i_val, uuid);
     setivalue(&nodes[tmpl.id].i_val, static_cast<lua_Integer>(sc.id));
     setsvalue2n(L, &nodes[tmpl.name].i_val, name_ts);
     sethvalue(L, &nodes[tmpl.frame].i_val, frame_t);
@@ -917,8 +1103,8 @@ int l_store(lua_State* L) {
   const World* world = session(L).world;
   const char* key = luaL_checkstring(L, 1);
   if (world) {
-    if (auto it = world->store.find(key); it != world->store.end()) {
-      lua_pushlstring(L, it->second.data(), it->second.size());
+    if (const auto* value = world->store.get(key)) {
+      lua_pushlstring(L, value->data(), value->size());
       return 1;
     }
   }
@@ -995,6 +1181,20 @@ std::string default_path() {
   return std::format("{}/.config/ssg/init.lua", home ? home : "");
 }
 
+std::size_t batch_size(std::span<const Effect> effects) {
+  if (effects.size() < 2) return 0;
+  std::size_t count = 0;
+  LuaFunction fn;
+  for (const auto& effect : effects) {
+    if (auto* call = std::get_if<CallLua>(&effect)) {
+      if (count && call->function != fn) return 0;
+      fn = call->function;
+      ++count;
+    }
+  }
+  return count > 1 ? count : 0;
+}
+
 struct Runtime::Lua : Session {};
 
 Runtime::Runtime() = default;
@@ -1024,18 +1224,22 @@ std::expected<Config, std::string> Runtime::load(const std::string& path, const 
   lua_gc(L, LUA_GCGEN, 100, 200);
   lua_sethook(L, &stop_slow_lua, LUA_MASKCOUNT, 50000);
 
-  lua_createtable(L, 0, 12);
+  lua_createtable(L, 0, 15);
   for (auto [name, fn] :
        {std::pair{"bind", &l_bind}, std::pair{"on", &l_on}, std::pair{"summon", &l_summon}, std::pair{"run", &l_run},
         std::pair{"front", &l_front}, std::pair{"apps", &l_apps}, std::pair{"windows", &l_windows},
         std::pair{"focused", &l_focused}, std::pair{"screens", &l_screens}, std::pair{"pointer", &l_pointer},
-        std::pair{"store", &l_store}}) {
+        std::pair{"batch", &l_batch}, std::pair{"revision", &l_revision}, std::pair{"store", &l_store},
+        std::pair{"highlight", &l_highlight}}) {
     lua_pushcfunction(L, fn);
     lua_setfield(L, -2, name);
   }
   lua_pushlstring(L, kVersion.data(), kVersion.size());
   lua_setfield(L, -2, "version");
   lua_setglobal(L, "ssg");
+  if (luaL_loadbufferx(L, kPlanLua.data(), kPlanLua.size(), "=ssg.plan", "t") != LUA_OK ||
+      lua_pcall(L, 0, 0, 0) != LUA_OK)
+    return std::unexpected(pop_error(L));
 
   // require("ssg.tile") gets the layouts that ship inside ssg, and require
   // finds a config's own modules beside it.
@@ -1088,7 +1292,7 @@ std::expected<Config, std::string> Runtime::load(const std::string& path, const 
   if (status != LUA_OK) return std::unexpected(pop_error(L));
 
   generation_ = next->generation;
-  Config config{std::move(next->bindings), std::move(next->hooks)};
+  Config config{std::move(next->bindings), std::move(next->hooks), next->highlight};
   next->bindings.clear();
   next->hooks.clear();
   lua_ = std::move(next);
@@ -1098,19 +1302,21 @@ std::expected<Config, std::string> Runtime::load(const std::string& path, const 
 std::expected<std::vector<Command>, std::string> Runtime::call(LuaFunction function, const World& world,
                                                                std::chrono::milliseconds limit,
                                                                std::optional<WindowId> window,
-                                                               const std::optional<Gone>& gone) {
+                                                               const std::optional<Gone>& gone, Batch batch) {
   if (!lua_ || function.generation != lua_->generation) return {};
+  if (!batch.id || batch.index <= 1 || lua_->indexed_batch != batch.id) lua_->locations.clear();
+  lua_->indexed_batch = batch.id;
   const Window* about = gone ? &gone->window : nullptr;
   if (window && !gone) {
-    auto it = std::ranges::find(world.windows, *window, &Window::id);
-    if (it == world.windows.end()) return {};  // it closed before the call
-    about = &*it;
+    about = lua_->lookup(world, *window, batch.count >= 8);
+    if (!about) return {};  // it closed before the call
   }
   lua_State* L = lua_->state.get();
   std::vector<Command> commands;
   int status = LUA_OK;
   {
     Running running(*lua_, world, limit);
+    lua_->batch = batch;
     lua_->commands = &commands;
     lua_checkstack(L, 4);
     const TValue* fn_val = luaH_getint(lua_->functions_table, static_cast<lua_Integer>(function.index));
@@ -1124,8 +1330,181 @@ std::expected<std::vector<Command>, std::string> Runtime::call(LuaFunction funct
     }
     status = lua_pcall(L, about ? 1 : 0, 0, 0);
     lua_->commands = nullptr;
+    lua_->batch = {};
   }
   if (status != LUA_OK) return std::unexpected(pop_error(L));
+  return commands;
+}
+
+namespace {
+
+// Calls into an already configured tiler. Read queries run with no command
+// sink, and lookup never invokes a user-provided __index outside lua_pcall.
+class TileCall {
+ public:
+  TileCall(Session& s, const World& world)
+      : L(s.state.get()), s_(s), running_(s, world, std::chrono::milliseconds(200)), top_(lua_gettop(L)) {
+    s_.locations.clear();
+    s_.indexed_batch = 0;
+  }
+  ~TileCall() {
+    s_.commands = nullptr;
+    lua_settop(L, top_);
+  }
+  TileCall(const TileCall&) = delete;
+  TileCall& operator=(const TileCall&) = delete;
+
+  bool find(const char* method) const {
+    lua_pushliteral(L, LUA_LOADED_TABLE);
+    if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TTABLE) return false;
+    lua_pushliteral(L, "ssg.tile");
+    if (lua_rawget(L, -2) != LUA_TTABLE) return false;
+    lua_pushstring(L, method);
+    return lua_rawget(L, -2) == LUA_TFUNCTION;
+  }
+
+  std::expected<void, std::string> invoke(int args, int results, std::vector<Command>* commands = nullptr) const {
+    s_.commands = commands;
+    int status = lua_pcall(L, args, results, 0);
+    s_.commands = nullptr;
+    if (status != LUA_OK) return std::unexpected(pop_error(L));
+    return {};
+  }
+
+  lua_State* const L;
+
+ private:
+  Session& s_;
+  Running running_;
+  int top_;
+};
+
+}  // namespace
+
+Lifetimes lifetimes(const State& state) {
+  Lifetimes ids;
+  ids.reserve(state.windows.size() + state.elsewhere.size());
+  for (const auto& w : state.windows) ids.emplace_back(w.id, w.generation);
+  for (const auto& [id, w] : state.elsewhere) ids.emplace_back(id, w.generation);
+  return ids;
+}
+
+Lifetimes lifetimes(const World& world) {
+  Lifetimes ids;
+  ids.reserve(world.windows.size() + world.elsewhere.size());
+  for (const auto& w : world.windows) ids.emplace_back(w.id, w.generation);
+  ids.insert(ids.end(), world.elsewhere.begin(), world.elsewhere.end());
+  return ids;
+}
+
+namespace {
+void push_lifetimes(lua_State* L, const Lifetimes& ids) {
+  lua_createtable(L, 0, static_cast<int>(ids.size()));
+  for (const auto& [id, generation] : ids) {
+    lua_pushinteger(L, static_cast<lua_Integer>(generation));
+    lua_rawseti(L, -2, id);
+  }
+}
+
+}  // namespace
+
+std::expected<std::string, std::string> Runtime::explain(WindowId id, const World& world) {
+  if (!lua_) return "null";
+  TileCall tile(*lua_, world);
+  if (!tile.find("explain")) return "null";
+  lua_pushinteger(tile.L, id);
+  if (auto result = tile.invoke(1, 1); !result) return std::unexpected(result.error());
+  std::string policy;
+  if (auto error = to_json(tile.L, -1, policy); !error.empty()) return std::unexpected(error);
+  return valid_utf8(policy);
+}
+
+std::expected<std::vector<DropZone>, std::string> Runtime::drop_zones(WindowId id, const World& world) {
+  if (!lua_ || !id) return {};
+  TileCall tile(*lua_, world);
+  if (!tile.find("_drop_zones")) return {};
+  auto* L = tile.L;
+  lua_pushinteger(L, id);
+  if (auto result = tile.invoke(1, 1); !result) return std::unexpected(result.error());
+  if (lua_isnil(L, -1)) return {};
+  // Each row is (window, hit rectangle, landing rectangle). The former
+  // uses unrounded tile edges and the latter matches a window.frame command.
+  constexpr auto error = "invalid ssg.tile drop zones";
+  constexpr std::size_t stride = 9;
+  const auto n = lua_rawlen(L, -1);
+  if (!lua_istable(L, -1) || n % stride || n / stride > std::min(world.windows.size(), kMaxLayoutWindows))
+    return std::unexpected(error);
+  std::vector<DropZone> zones;
+  zones.reserve(n / stride);
+  lua_Integer index = 0;
+  auto read_rect = [&](Rect& r) {
+    for (double* field : {&r.x, &r.y, &r.w, &r.h}) {
+      if (lua_rawgeti(L, -1, ++index) != LUA_TNUMBER) return false;
+      *field = lua_tonumber(L, -1);
+      if (!std::isfinite(*field) || std::abs(*field) > 100000) return false;
+      lua_pop(L, 1);
+    }
+    return r.w >= 1 && r.h >= 1;
+  };
+  while (zones.size() < n / stride) {
+    lua_rawgeti(L, -1, ++index);
+    const auto value = lua_tointeger(L, -1);
+    if (!lua_isinteger(L, -1) || value <= 0 || value > std::numeric_limits<WindowId>::max() ||
+        (zones.empty() && value != id))
+      return std::unexpected(error);
+    lua_pop(L, 1);
+    DropZone zone{static_cast<WindowId>(value), {}};
+    auto* window = lua_->lookup(world, zone.id, n / stride >= 8);
+    if (!window) return std::unexpected(error);
+    zone.generation = window->generation;
+    Rect landing;
+    if (!read_rect(zone.frame) || !read_rect(landing)) return std::unexpected(error);
+    if (landing != zone.frame) zone.landing = landing;
+    zones.push_back(zone);
+  }
+  return zones;
+}
+
+std::expected<std::optional<TileStatus>, std::string> Runtime::tile_status(const World& world) {
+  if (!lua_) return std::nullopt;
+  TileCall tile(*lua_, world);
+  if (!tile.find("_status")) return std::nullopt;
+  if (auto result = tile.invoke(0, 5); !result) return std::unexpected(result.error());
+  auto* L = tile.L;
+  if (lua_isnil(L, -5)) return std::nullopt;
+  const auto count = lua_tointeger(L, -4);
+  const auto display = lua_tointeger(L, -1);
+  if (lua_type(L, -5) != LUA_TSTRING || !lua_isinteger(L, -4) || count < 0 ||
+      static_cast<std::size_t>(count) > world.windows.size() || !lua_isboolean(L, -3) || !lua_isboolean(L, -2) ||
+      !lua_isinteger(L, -1) || display < 0 || display > std::numeric_limits<std::uint32_t>::max())
+    return std::unexpected("invalid ssg.tile status");
+  return TileStatus{valid_utf8({lua_tostring(L, -5), lua_rawlen(L, -5)}), static_cast<std::size_t>(count),
+                    lua_toboolean(L, -3) != 0, lua_toboolean(L, -2) != 0, static_cast<std::uint32_t>(display)};
+}
+
+std::expected<std::vector<Command>, std::string> Runtime::tile_action(std::string_view action, const World& world) {
+  if (action != "undo" && action != "redo" && action != "stack" && action != "bsp" && action != "scroll")
+    return std::unexpected("unknown tile action");
+  if (!lua_) return std::unexpected("no config loaded");
+  TileCall tile(*lua_, world);
+  if (!tile.find("_action")) return std::unexpected("ssg.tile is not configured");
+  lua_pushlstring(tile.L, action.data(), action.size());
+  std::vector<Command> commands;
+  if (auto result = tile.invoke(1, 0, &commands); !result) return std::unexpected(result.error());
+  return commands;
+}
+
+std::expected<std::vector<Command>, std::string> Runtime::reconcile(const World& world, const Lifetimes* before) {
+  if (world.screens.empty() || !lua_) return {};
+  TileCall tile(*lua_, world);
+  if (!tile.find("_reconcile")) return {};
+  if (before)
+    push_lifetimes(tile.L, *before);
+  else
+    lua_pushnil(tile.L);
+  push_lifetimes(tile.L, lifetimes(world));
+  std::vector<Command> commands;
+  if (auto result = tile.invoke(2, 0, &commands); !result) return std::unexpected(result.error());
   return commands;
 }
 

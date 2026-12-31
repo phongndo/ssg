@@ -14,6 +14,10 @@ namespace ssg::platform::spaces {
 // Whether SkyLight's Desktop calls were found.
 bool available();
 
+// True when SkyLight reports an active native Space transition on any
+// display. Unavailable detection falls back to normal screen notifications.
+bool animating();
+
 // The Desktop a window is on: 0 if it is on none (closed, or hidden away),
 // on every Desktop, or unknown.
 std::uint64_t of_window(std::uint32_t window);

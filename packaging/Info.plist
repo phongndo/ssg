@@ -5,7 +5,11 @@
   <key>CFBundleIdentifier</key>
   <string>dev.ssg</string>
   <key>CFBundleName</key>
-  <string>ssg</string>
+  <string>SSG</string>
+  <key>CFBundleDisplayName</key>
+  <string>SSG</string>
+  <key>CFBundleIconFile</key>
+  <string>ssg.icns</string>
   <key>CFBundleExecutable</key>
   <string>ssg</string>
   <key>CFBundlePackageType</key>

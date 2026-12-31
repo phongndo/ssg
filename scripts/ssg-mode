@@ -44,25 +44,52 @@ build() {
   (cd "$repo" && in_dev_shell bash -c 'cmake --preset release >/dev/null && cmake --build --preset release')
 }
 
-# Install the build, signed so that macOS keeps ssg's Accessibility grant
-# across rebuilds: an ad-hoc signature changes with every build.
-install_binary() {
-  local identity tmp
+# Keep one app and one launchd entry across upgrades. The executable symlink
+# also migrates older dev installs that used a bare ~/.local/bin/ssg.
+install_binary() (
+  local identity tmp old_requirement
+  local lib="$HOME/.local/share/ssg/libexec"
+  local app="$lib/ssg.app"
+  mkdir -p "$(dirname "$bin")" "$lib"
+  [[ ! -d $bin ]] || die "$bin is a directory"
+  [[ ! -L $app ]] || die "refusing to replace a symlink at $app"
+  if [[ -e $app ]]; then
+    [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == dev.ssg ]] ||
+      die "$app does not belong to SSG"
+  fi
+  tmp=$(mktemp -d "$lib/.ssg-install.XXXXXXXX")
+  # A failed replacement or an interrupt must leave the old app intact.
+  trap '
+    if [[ -e $tmp/old && ! -e $app ]]; then
+      mv "$tmp/old" "$app" || exit 1
+    fi
+    rm -rf "$tmp"
+  ' EXIT
+  "$repo/scripts/release.sh" bundle "$repo/build/release/ssg" "$tmp/ssg.app"
   identity=$(security find-identity -v -p codesigning |
     awk -F'"' '/Apple Development|Developer ID Application/ { print $2; exit }')
-  mkdir -p "$(dirname "$bin")"
-  tmp=$(mktemp "$bin.XXXXXX")
-  cp "$repo/build/release/ssg" "$tmp"
-  chmod 755 "$tmp" # mktemp makes it 0600
-  if [ -n "$identity" ]; then
-    codesign --force --sign "$identity" --identifier dev.ssg "$tmp"
-  else
-    codesign --force --sign - --identifier dev.ssg "$tmp"
-    say "warning: no code signing identity, so macOS asks for Accessibility again after each update"
+  if [[ -z $identity ]]; then
+    identity=-
+    say "warning: ad-hoc builds may need Accessibility again after each update"
   fi
-  mv -f "$tmp" "$bin"
-  say "installed $bin"
-}
+  codesign --force --sign "$identity" --options runtime --timestamp=none \
+    --entitlements "$repo/packaging/entitlements.plist" "$tmp/ssg.app"
+  codesign --verify --strict "$tmp/ssg.app"
+  if [[ -e $app ]] && ! codesign -dv "$app" 2>&1 | grep -q '^Signature=adhoc'; then
+    # Refuse a silent switch to ad hoc or another signing identity.
+    old_requirement=$(codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p')
+    if [[ -z $old_requirement ]] || ! codesign --verify --strict -R="$old_requirement" "$tmp/ssg.app"; then
+      die "the new build doesn't match the installed SSG signature. Check your signing identity. SSG is unchanged"
+    fi
+  fi
+  ln -s "$app/Contents/MacOS/ssg" "$tmp/link"
+  if [[ -e $app ]]; then mv "$app" "$tmp/old"; fi
+  if ! mv "$tmp/ssg.app" "$app" || ! mv -f "$tmp/link" "$bin"; then
+    if [[ -e $app ]]; then mv "$app" "$tmp/failed"; fi
+    die "could not install SSG"
+  fi
+  say "installed $app"
+)
 
 # xml TEXT: TEXT escaped for a plist <string>.
 xml() {
@@ -127,15 +154,6 @@ start_ssg() {
   wait_for_ssg
 }
 
-ask_for_accessibility() {
-  if "$bin" state --json | grep -q '"accessibility":false'; then
-    say ""
-    say "ssg needs Accessibility. In the window that opens, turn on ssg; the keys"
-    say "start working as soon as you do."
-    open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-  fi
-}
-
 case "${1:-}" in
   on)
     build
@@ -154,7 +172,6 @@ case "${1:-}" in
     fi
     say "ssg is on"
     "$bin" doctor || true
-    ask_for_accessibility
     ;;
   off)
     if loaded; then launchctl bootout "gui/$uid/$label"; fi

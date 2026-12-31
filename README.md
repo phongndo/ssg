@@ -1,6 +1,6 @@
 # ssg
 
-A fast, headless, keyboard-driven window manager for macOS, scriptable from Lua,
+A fast, keyboard-driven window manager for macOS, scriptable from Lua,
 the shell and agents. It works with System Integrity Protection on.
 
 Summon an app by key, return to the previous one, tile or stack the windows of
@@ -17,7 +17,8 @@ brew install phongndo/tap/ssg
 ssg service start
 ```
 
-Turn on **ssg** in the Accessibility settings that open. Press
+Click **Allow Access** in SSG and turn on **SSG** in Accessibility settings.
+Setup closes automatically. Press
 <kbd>Option</kbd>+<kbd>F</kbd> for Finder and <kbd>Option</kbd>+<kbd>Q</kbd>
 to switch back. The service runs now and at login. It creates
 [`~/.config/ssg/init.lua`](examples/init.lua) only if you have no config.
@@ -46,7 +47,8 @@ then move the running ssg to the new version:
 ssg service restart
 ```
 
-macOS keeps the Accessibility permission across updates. To remove ssg, run
+Updates with the same signing identity normally keep Accessibility access.
+To remove ssg, run
 `ssg service stop` first, then `brew uninstall ssg`, `nix profile remove ssg`, or
 `rm -r ~/.local/share/ssg ~/.local/bin/ssg`.
 
@@ -78,7 +80,7 @@ Each release file has a [build provenance attestation](https://docs.github.com/e
 which ties it to this repository's release workflow:
 
 ```sh
-gh attestation verify ssg-v0.1.1-macos-universal.tar.gz --repo phongndo/ssg
+gh attestation verify ssg-v0.2.0-macos-universal.tar.gz --repo phongndo/ssg
 ```
 
 ssg is signed, but not notarized by Apple. The installs above are not affected; if
@@ -90,6 +92,9 @@ you download the archive in a browser, macOS refuses to open it until you run
 ```sh
 ssg service start               # runs ssg now and at login; also stop, restart, status and log
 ssg doctor                      # permissions, event tap, config
+ssg pause                       # release shortcuts and leave windows in place
+ssg resume                      # reconcile changes on the current desktop
+ssg toggle                      # switch between paused and active
 ssg summon md.obsidian          # md.obsidian in front in 3.9 ms (via activate)
 ssg summon com.spotify.client   # closed to the background? reopened, as the Dock does
 ssg summon md.obsidian launch=false   # only if it is already running
@@ -97,6 +102,13 @@ ssg focus.previous
 ssg window.frame 4242 x=10 y=40 w=800 h=600   # window 4242 at 10,40 800x600 in 8.2 ms (via set)
 ssg window.focus 4242
 ssg state                       # everything ssg knows, as JSON; window ids are here
+ssg windows app=com.apple.finder --json
+ssg explain 4242                # native facts and the layout rule that matched
+ssg explain focused             # inspect the front app's focused window
+ssg wait focus 4242 timeout_ms=2000
+ssg subscribe windows --reconnect
+ssg apply --plan desk.json      # preview
+ssg apply desk.json             # apply and wait for the results
 ssg reload                      # after editing the config
 ssg check                       # whether the config loads, without the daemon
 ssg bench com.apple.finder md.obsidian -n 50
@@ -140,15 +152,17 @@ end)
 | `ssg.on("window.created", function)` | call `function(window)` for each window that opens while ssg runs |
 | `ssg.on("window.changed", function)` | call `function(window)` after you drag or resize a window with the mouse and let go |
 | `ssg.on("window.closed", function)` | call `function(window)`, as last seen (with its `home`, `app` and `hidden`), when a window closes or its app quits |
-| `ssg.on("window.state", function)` | call `function(window)` when it is minimized or restored, enters or leaves full screen, changes Desktop, or its app hides or shows |
+| `ssg.on("window.state", function)` | call `function(window)` when visibility, Desktop, role or size constraints change |
 | `ssg.on("screen.changed", function)` | call `function()` when the list returned by `ssg.screens()` changes |
 | `ssg.front()` | the front app as `{ bundle_id, path, pid }`, or nil |
 | `ssg.apps()` | the running apps, most recently active first |
 | `ssg.summon(app)` | bring an app forward: a bundle id, or a table from `front()`/`apps()` |
 | `ssg.run(method [, params])` | run any command a key can, such as `"window.frame"` or `"window.focus"` |
-| `ssg.windows()` | windows on screen: `{ id, pid, app, title, frame, home, space, standard, minimized, fullscreen, focused, hidden }`; `home` is where ssg last put the window, `space` its Desktop |
+| `ssg.windows()` | windows on screen with `id, generation, pid, app, title, frame, home, space, standard, subrole, minimized, fullscreen, focused, hidden, min_w, min_h, max_w, max_h`; `home` is where ssg last put the window, `space` its Desktop |
 | `ssg.focused()` | the front app's focused window, or nil |
-| `ssg.screens()` | displays: `{ id, name, frame, visible, space }`, the main one first; `space` is the Desktop it shows |
+| `ssg.screens()` | displays with `id, uuid, name, frame, visible, space`, the main one first; `space` is the Desktop it shows |
+| `ssg.plan()` | start a checked arrangement against this snapshot, with chainable `:frame(window, rect)`, `:focus(window)` and a final `:apply()` |
+| `ssg.revision()` | opaque version of display geometry, window membership, eligibility and frames |
 | `ssg.pointer()` | `{ x, y }`: where the left button last came up |
 | `ssg.store(key)` | the string kept with `ssg.run("store.set", { key = k, value = v })`, or nil; kept across reloads |
 
@@ -165,6 +179,7 @@ in the `ssg.tile` module; each Desktop has its own:
 |---|---|
 | `stack` | each window that opens fills the screen; one you drag or resize goes back when you let go, as with yabai |
 | `bsp` | each window gets a tile: a new one splits a tile in two, the largest unless focus hasn't moved yet |
+| `scroll` | experimental, fixed-width columns. Windows beyond the viewport share the edge columns. `tile.scroll(1)` and `tile.scroll(-1)` step through them. |
 
 ```lua
 local tile = require("ssg.tile")
@@ -181,11 +196,150 @@ a module of your own beside `init.lua` loads with `require` too. The example
 config binds the rest: `tile.zoom`, `tile.cycle`, `tile.grow` and
 `tile.balance`.
 
+### Menu bar and pause
+
+Open the SSG icon to see the display, current layout and managed window
+count. Choose **Layout** to switch between Stack, Split and Scroll.
+**Undo Layout Change** and **Redo Layout Change** use the same per-Desktop
+history as Lua. Layout controls appear when your config calls `tile.setup`.
+**Inspect Focused Window…** shows the window's app, placement, size and
+the reason it was tiled, floated, ignored or suspended. A matching rule
+is numbered from 1 in the order it appears in `rules`.
+
+**Pause SSG** releases bound keys, hides outlines and stops automatic and
+requested window changes. Queries, plan previews and config reloads still
+work. SSG keeps track of windows that open or close. **Resume SSG** uses
+the current inventory to refresh layouts, preserving manual Stack snaps.
+Pause lasts until resume or a daemon restart. Use `ssg service start --no-menu`
+for keyboard and CLI control alone. Listen-only mode also omits the menu.
+
+If macOS disconnects the keyboard listener, SSG retries automatically.
+Check `ssg doctor` for the current listener and Accessibility status.
+During a Desktop or display change, SSG hides outlines and waits for a
+stable layout before moving windows. If you press a Lua shortcut during
+the switch, press it again once the Desktop settles. SSG discards the
+keypress to avoid acting on a different window.
+
+### Focus outline and drag preview
+
+Add `ssg.highlight(true)` to the top level of `~/.config/ssg/init.lua` and run
+`ssg reload` for a white, 2-point outline on the focused window. It follows
+focus and frame changes, passes clicks through, and hides in Mission Control
+and for full-screen windows. It works with or without tiling.
+
+To customize the defaults, use a table in place of `true`.
+
+```lua
+ssg.highlight { color = "#FFFFFF", width = 2, radius = 12 }
+```
+
+Width accepts 0.5 to 12 points and radius accepts 0 to 64 points. Remove the
+line or use `ssg.highlight(false)` to switch it off on reload.
+The menu's **Focus Outline** switch lasts until the next config reload or
+restart.
+
+In Split and Scroll, drag a tiled window over another tile to preview a
+swap. A white outline marks the destination. Release to swap. The preview
+requires a confirmed move. It stays off for resizes, floating windows and
+zoomed layouts. In Split, SSG also skips the preview if windows have
+different minimum sizes and the workspace has more than 64 members.
+To disable it, set `drag_preview = false` inside `tile.setup { … }`.
+The focus outline and the drag preview are independent.
+
+### Layout controls
+
+In BSP, `tile.group("right")` puts the focused window in its neighbour’s
+tile, even across apps. `tile.next_in_group()` and `tile.previous_in_group()`
+raise a member without resizing the group. `tile.ungroup()` splits it out.
+The layout respects known minimum sizes. When a split cannot fit, its two
+branches share that rectangle until space returns.
+
+`tile.undo()` and `tile.redo()` restore edits for the current Desktop.
+History keeps up to 32 edits in memory by default and clears on config
+reload. If the usable screen changes or a new window would be affected,
+you can retry when the Desktop matches again. History cannot reopen
+closed windows or restore a frame to a replacement window.
+
+For more control, replace the example’s `tile.setup` call with your own.
+
+```lua
+tile.setup {
+  layout = "bsp", gap = 8, columns = 2, history = 32,
+  single = { width = 0.8, max_width = 1440, center = true },
+  displays = { ["YOUR-DISPLAY-UUID"] = { layout = "stack" } },
+  rules = {
+    { app = "com.apple.finder", title = "^Downloads$", mode = "float" },
+    { subrole = "AXDialog", mode = "ignore" },
+  },
+}
+```
+
+Use the UUID from `ssg state`. Rules match in order and accept `tile`,
+`float` or `ignore`. Titles use Lua patterns and are evaluated on admission
+and reflow. Renaming a window alone does not rearrange the screen.
+
 On macOS 27, closing an app during Mission Control can leave space reserved
 for a hidden Dock. If the bottom Dock is set to auto-hide and the space
 persists, ssg briefly shows its own Dock icon to refresh the usable area.
 `ssg.tile` restores shortened windows when the space returns. Your Dock
 preferences stay unchanged.
+
+### Checked arrangements
+
+[examples/reading.lua](examples/reading.lua) puts Preview and Notes side by
+side and focuses Notes. Copy it beside `init.lua` and bind it with
+`ssg.bind("alt-r", (require("reading")))`. The function looks up both windows
+each time. Lua commands run after the callback and report errors to the log.
+
+For the CLI, start with `ssg state --json`. Copy the current `revision` and
+each target’s `id` and `generation` into a JSON file like this one.
+
+```json
+{
+  "revision": 123,
+  "frames": [
+    {"id": 42, "generation": 7, "x": 0, "y": 25, "w": 800, "h": 600}
+  ],
+  "focus": {"id": 42, "generation": 7}
+}
+```
+
+Preview with `ssg apply --plan desk.json`. Apply the same file with
+`ssg apply desk.json`. Use `-` to read stdin. A plan accepts up to 256
+distinct frames and an optional focus target. Omitting a guard or setting
+it to zero accepts the current version. Include both guards when reusing
+observations. An invalid row rejects the whole plan before any moves.
+After dispatch, macOS can adjust or refuse individual changes. Check
+`changes` in request order for the target, actual frame and status.
+A partial failure sets `complete` to false and exits 1. Successful changes
+remain in place. An adjusted frame counts as a completed change.
+
+### Automation
+
+- `ssg capabilities` reports the daemon’s capabilities. `ssg sync` returns
+  the reducer snapshot when the request is processed. Pending Accessibility
+  operations may still finish later.
+- `ssg windows` accepts `app`, `pid`, `space`, `id` and `focused` filters
+  together. `ssg wait window ID`, `ssg wait absent ID` and `ssg wait focus ID`
+  use subscriptions. The default timeout is 2 seconds. Pass `generation=N`
+  from a window snapshot to follow just that lifetime. If macOS reuses the
+  same ID, `wait absent` then succeeds for the old window and `wait focus`
+  ignores the replacement. Omit the generation to match any window with that ID.
+- `ssg subscribe [all|windows|focus|apps|screens] [--reconnect] [--json]`
+  prints one JSON object per line. `channel=windows` also works. Replace
+  cached data on a snapshot. Each connection starts at sequence 0.
+  Window deltas contain `upsert`, `removed` and optionally `order`. Other
+  changed channels replace their previous value.
+  Reconnect for a fresh snapshot after a sequence gap or a slow-reader
+  disconnect. With `--reconnect` the CLI can also wait for the daemon to start.
+- For an MCP client, configure `ssg` with argument `mcp` as a stdio server.
+  The server runs up to four tools concurrently. A cancellation stops
+  waiting for the result and frees the slot. Changes already sent to the
+  daemon can still take effect. `ssg_wait` also accepts `generation`.
+  `ssg_apply` previews unless given `dry_run=false`. Use `ssg_explain` with
+  `focused=true` or one window ID. `ssg_pause` and `ssg_resume` are safe to
+  repeat. The [ssg skill](skills/ssg/SKILL.md) describes the workflow for
+  coding agents.
 
 ### Editor support
 
@@ -209,10 +363,23 @@ checkout.
 
 ## Permissions
 
-ssg needs Accessibility, for its keyboard event tap and to move windows. Under
-`ssg service` it has a grant of its own, which macOS ties to ssg's bundle id and
-signing certificate, so updates keep it. Run as `ssg daemon` in a terminal, it uses
-the terminal's grant instead; `ssg doctor` says which app's.
+SSG needs Accessibility to move windows and respond to shortcuts. The login
+service shows one setup window when it needs access. If macOS doesn't prompt
+after **Allow Access**, choose **Open System Settings**. Reopen a dismissed
+window with **Set Up Accessibility…** in the SSG menu or run
+`ssg service restart`. A service started with `--no-prompt` skips automatic
+setup until the next `ssg service start` without that flag.
+
+**Missing or duplicate entries?** Choose that link in setup, then **Show in
+Finder** to locate the running copy. In System Settings → Privacy & Security →
+Accessibility, enable that copy or use **+** to add it. Remove only old copies
+you recognize with **−**. SSG never resets your permissions.
+
+Run `ssg doctor` to check who owns the grant. A foreground `ssg daemon` can
+inherit its terminal's access. Use `ssg service start` for SSG's own grant.
+If macOS disables the shortcut listener, SSG tries to re-enable it or
+reconnects automatically. Doctor reports Secure Input separately. Shortcuts
+remain unavailable while macOS hides key presses in a password field.
 
 ## Security
 
@@ -249,7 +416,12 @@ just test asan                  # build a preset and run its tests (debug, relea
 just lint                       # formatting, the Lua checked by its language server, shell, workflows
 just tidy                       # clang-tidy, every source at once
 just format                     # format the C++, shell and Nix in place
+examples/ui-demo/build.sh --test  # check native controls and simulated drag geometry on macOS
+examples/ui-demo/build.sh         # build the standalone settings demo in build/preview
 ```
+
+The settings demo uses sample windows and simulated permission states.
+It never starts the daemon or writes to your SSG configuration.
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs these same
 tasks, every job at once: lint, clang-tidy, the release, asan and tsan presets on
@@ -280,13 +452,32 @@ intermediate states checked before timing. Each check verifies the app's
 window order and which windows are on another Desktop.
 
 Lower times are better. Compare repeated runs on the same machine with
-matching counts. For an overall speedup, take the geometric mean of the
-eight ratios of old to new median times.
+matching workloads and counts. Compare state output size as well as
+latency when its schema changes.
 
 The event streams have 36 and 400 windows. The other rows measure an app
 listing, a state reply, a JSON-RPC round trip in memory, a mark or jump key,
-a tiling key and a replayed event. Each event includes the invariant check.
+a tiling key, a checked 32-window arrangement with simulated readbacks and
+exact focus confirmation, a 32-window BSP open/close burst and a replayed event.
+The burst checks for 32 frame commands and one save on open, then a
+single save on close. Each event includes the invariant check.
 Socket and macOS Accessibility latency are outside these timings.
+
+Run `build/release/ssg_benchmark --scale` to exercise larger layouts and
+a full Lua queue. The timing rows use the same units as above.
+
+| Row | Second column | Third column |
+|---|---|---|
+| `arrange256` | Time for 256 frames and focus, including reverse-order readbacks | Effects |
+| `events1024` | Time per event on a 1,024-window desktop | Effects |
+| `arrange1024` | Time for the same 256-frame plan on a 1,024-window desktop | Effects |
+| `snapshot16` | Time to capture and release 16 Lua snapshots | Snapshots |
+| `lua_bytes` | Live Lua heap in bytes after 32 edits to a 128-window BSP layout | Extra bytes compared with history disabled |
+| `store_bytes` | Distinct saved string bytes across the daemon state and queued snapshots | Snapshots held |
+
+The heap test forces collection only in the benchmark. The snapshot test
+holds four 64 KiB values constant. Both memory rows measure specific data
+within the process and exclude allocator overhead.
 
 ### Layout
 
@@ -325,9 +516,11 @@ ssg-mode record [FILE | off]   # restart, recording every event (see below)
 ```
 
 The first `ssg-mode on` copies [examples/init.lua](examples/init.lua) to
-`~/.config/ssg/init.lua` if you have no config yet, and opens the Accessibility
-settings for you to turn ssg on. ssg is signed with your development
-certificate, so the grant survives rebuilds. `ssg-mode update` loads your
+`~/.config/ssg/init.lua` if you have no config yet. The CLI links to
+`~/.local/share/ssg/libexec/ssg.app`. Moving from the old standalone binary
+may require a one-time grant. Rebuilds use your development certificate.
+Ad hoc builds without a certificate can require access again.
+`ssg-mode update` loads your
 config with the new build before restarting, and stops if it does not load,
 so an update never leaves you without keys. Methods that were removed say
 what replaced them: `mark.set` and `mark.jump` are a few lines of Lua now.

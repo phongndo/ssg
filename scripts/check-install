@@ -23,6 +23,10 @@ echo "$ssg -> $binary"
 
 [[ $(ssg --version) == "ssg $version" ]] || fail "this is $(ssg --version), not ssg $version"
 [[ $app == *.app ]] || fail "$binary is not in an app bundle, so updates would lose its Accessibility grant"
+info="$app/Contents/Info.plist"
+[[ $(plutil -extract CFBundleIdentifier raw "$info") == dev.ssg ]] || fail "unexpected SSG bundle identity"
+[[ $(plutil -extract CFBundleIconFile raw "$info") == ssg.icns && -s $app/Contents/Resources/ssg.icns ]] ||
+  fail "SSG icon missing from the installed app"
 codesign --verify --strict --verbose=2 "$app"
 if [[ $released == released ]]; then
   codesign --verify --strict -R="$("$root/scripts/release.sh" requirement)" "$app" || fail "not the release signature"

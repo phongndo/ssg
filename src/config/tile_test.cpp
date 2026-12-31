@@ -33,12 +33,12 @@ struct Sim {
   int commands = 0;
   std::map<WindowId, double> min_width;  // apps that will not go narrower
 
-  explicit Sim(std::string_view layout, std::string_view extra = "") {
+  explicit Sim(std::string_view layout, std::string_view extra = "", std::string_view options = "") {
     static int n = 0;
     path = std::filesystem::temp_directory_path() / std::format("ssg-tile-test-{}-{}.lua", getpid(), ++n);
     std::ofstream(path) << std::format(R"(
 local tile = require("ssg.tile")
-tile.setup {{ layout = "{}", gap = 10, float = {{ "float.app" }} }}
+tile.setup {{ layout = "{}", gap = 10, float = {{ "float.app" }}, {} }}
 ssg.bind("alt-1", function() tile.layout("bsp") end)
 ssg.bind("alt-3", function() tile.layout("stack") end)
 ssg.bind("alt-h", function() tile.move("left") end)
@@ -50,9 +50,16 @@ ssg.bind("alt-b", function() tile.balance() end)
 ssg.bind("alt-tab", function() tile.cycle(1) end)
 ssg.bind("alt-j", function() tile.focus("down") end)
 ssg.bind("alt-shift-l", function() tile.focus("right") end)
+ssg.bind("alt-c", function() tile.group("left") end)
+ssg.bind("alt-v", tile.ungroup)
+ssg.bind("alt-n", tile.next_in_group)
+ssg.bind("alt-p", tile.previous_in_group)
+ssg.bind("alt-u", tile.undo)
+ssg.bind("alt-r", tile.redo)
+ssg.bind("alt-s", function() tile.scroll(-1) end)
 {}
 )",
-                                       layout, extra);
+                                       layout, options, extra);
     Screen screen;
     screen.id = 1;
     screen.frame = {0, 0, 1000, 800};
@@ -80,8 +87,12 @@ ssg.bind("alt-shift-l", function() tile.focus("right") end)
   }
 
   // Runs a Lua function and carries out its commands as macOS and ssg would.
-  void run(LuaFunction fn, std::optional<WindowId> id = std::nullopt, const std::optional<Gone>& gone = std::nullopt) {
-    auto out = lua.call(fn, world, std::chrono::milliseconds(500), id, gone);
+  void run(LuaFunction fn, std::optional<WindowId> id = std::nullopt, const std::optional<Gone>& gone = std::nullopt,
+           config::Batch batch = {}) {
+    apply(lua.call(fn, world, std::chrono::milliseconds(500), id, gone, batch));
+  }
+
+  void apply(const std::expected<std::vector<Command>, std::string>& out) {
     REQUIRE_MESSAGE(out, out.error());
     for (const auto& c : *out) {
       ++commands;
@@ -92,7 +103,7 @@ ssg.bind("alt-shift-l", function() tile.focus("right") end)
         if (auto m = min_width.find(f->id); m != min_width.end()) w->frame.w = std::max(w->frame.w, m->second);
         world.homes[f->id] = w->frame;
       } else if (auto* s = std::get_if<StoreSet>(&c)) {
-        world.store[s->key] = s->value;
+        world.store.set(s->key, s->value);
       } else if (auto* focus = std::get_if<WindowFocus>(&c)) {
         auto w = std::ranges::find(world.windows, focus->id, &Window::id);
         REQUIRE(w != world.windows.end());
@@ -100,6 +111,13 @@ ssg.bind("alt-shift-l", function() tile.focus("right") end)
         world.front = w->pid;
       }
     }
+  }
+
+  config::TileStatus status() {
+    auto result = lua.tile_status(world);
+    REQUIRE_MESSAGE(result, result.error());
+    REQUIRE(result->has_value());
+    return **result;
   }
 
   void key(std::string_view chord) {
@@ -387,6 +405,10 @@ TEST_CASE("ssg.tile: floating windows and apps stay out of the layout") {
   CHECK(sim.frame(2) == Rect{50, 50, 300, 300});  // stays where you put it
   sim.key("alt-space");                           // back into the layout
   check_tiled(sim);
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == Rect{50, 50, 300, 300});  // undo restores its floating position
+  sim.key("alt-r");
+  check_tiled(sim);
   sim.open(9, 2);  // an app on the float list
   CHECK(sim.frame(9) == Rect{200, 200, 300, 300});
 }
@@ -425,6 +447,72 @@ TEST_CASE("ssg.tile: minimizing one of many windows lays out the rest in one cal
   int before = sim.commands;
   sim.run(sim.hook(kWindowState), WindowId{3});  // nothing changed: only the save
   CHECK(sim.commands - before == 1);
+}
+
+TEST_CASE("ssg.tile: a reducer batch reflows each BSP Desktop once and saves only after its last hook") {
+  Sim sim("bsp");
+  constexpr WindowId count = 16;
+  for (WindowId id = 1; id <= count; ++id) sim.existing(id);
+  sim.focus(count);
+  // Every callback sees one immutable World, even when earlier callbacks
+  // already issued frame requests. This exposes redundant layout passes.
+  auto check = [&](std::string_view hook, WindowId n, std::uint64_t batch, WindowId frames) {
+    std::size_t total = 0;
+    for (WindowId id = 1; id <= n; ++id) {
+      auto out = sim.lua.call(sim.hook(hook), sim.world, std::chrono::milliseconds(500), id, std::nullopt,
+                              config::Batch{batch, id, n});
+      REQUIRE_MESSAGE(out, out.error());
+      for (auto& cmd : *out) {
+        if (std::holds_alternative<WindowFrame>(cmd)) {
+          ++total;
+        } else {
+          REQUIRE(std::holds_alternative<StoreSet>(cmd));
+          CHECK(id == n);
+          sim.world.store.set("ssg.tile", std::get<StoreSet>(cmd).value);
+        }
+      }
+      if (id == n) {
+        REQUIRE_FALSE(out->empty());
+        CHECK(std::holds_alternative<StoreSet>(out->back()));
+      }
+    }
+    CHECK(total == frames);
+  };
+  check(kWindowCreated, count, 17, count);
+  sim.load();
+  for (WindowId id = 1; id <= count / 2; ++id) sim.find(id)->minimized = true;
+  check(kWindowState, count / 2, 18, count / 2);
+  sim.load();
+  sim.key("alt-b");
+  check_tiled(sim);
+}
+
+TEST_CASE("ssg.tile: arranging a full app listing still leaves space to save the layout") {
+  Sim sim("bsp");
+  for (WindowId id = 1; id <= kMaxWindowsPerApp; ++id) sim.existing(id);
+  sim.focus(1);
+  sim.key("alt-1");
+  CHECK(sim.commands == kMaxWindowsPerApp + 1);
+}
+
+TEST_CASE("ssg.tile: batching leaves custom layout callbacks and saves in order") {
+  Sim sim("bsp", R"(
+local arrange = tile.layouts.bsp.arrange
+tile.layouts.bsp.arrange = function(ws, ids, area)
+  ws.calls = (ws.calls or 0) + 1
+  return arrange(ws, ids, area)
+end
+)");
+  sim.existing(1);
+  sim.existing(2);
+  for (WindowId id = 1; id <= 2; ++id) {
+    auto out = sim.lua.call(sim.hook(kWindowCreated), sim.world, std::chrono::milliseconds(500), id, std::nullopt,
+                            config::Batch{21, id, 2});
+    REQUIRE_MESSAGE(out, out.error());
+    REQUIRE_FALSE(out->empty());
+    REQUIRE(std::holds_alternative<StoreSet>(out->back()));
+    CHECK(std::get<StoreSet>(out->back()).value.find(std::format("[\"calls\"]={}", id)) != std::string::npos);
+  }
 }
 
 TEST_CASE("ssg.tile: a window its app keeps wider than its tile still swaps when dropped") {
@@ -470,14 +558,14 @@ TEST_CASE("ssg.tile: a window discovered on a second display leaves its old layo
   CHECK(saved.find("74235") == saved.rfind("74235"));  // just the new display's stack order
   sim.load();
   sim.close(id);
-  CHECK(saved.find("74235") == std::string::npos);
+  CHECK(sim.world.store.at("ssg.tile").find("74235") == std::string::npos);
 }
 
 TEST_CASE("ssg.tile: closing a window also cleans up duplicate memberships saved by older configs") {
   Sim sim("stack");
   sim.existing(74235);
-  sim.world.store["ssg.tile"] = R"({spaces={["d5:1"]={layout="bsp",order={74235},tree={id=74235}},
-                                             ["d5:2"]={layout="stack",order={74235},zoomed=74235}}})";
+  sim.world.store.set("ssg.tile", R"({spaces={["d5:1"]={layout="bsp",order={74235},tree={id=74235}},
+                                             ["d5:2"]={layout="stack",order={74235},zoomed=74235}}})");
   sim.load();
   sim.close(74235);
   CHECK(sim.world.store.at("ssg.tile").find("74235") == std::string::npos);
@@ -511,7 +599,7 @@ TEST_CASE("ssg.tile: zoom fills the screen and gives the tile back") {
 
 TEST_CASE("ssg.tile: a Desktop saved with a layout that no longer exists falls back") {
   Sim sim("bsp");
-  sim.world.store["ssg.tile"] = R"({["spaces"]={["d5:1"]={["layout"]="master",["order"]={}}}})";
+  sim.world.store.set("ssg.tile", R"({["spaces"]={["d5:1"]={["layout"]="master",["order"]={}}}})");
   sim.load();
   sim.open(1);
   sim.open(2);
@@ -622,17 +710,17 @@ end)
   sim.drag(1, {10, 40, 480, 380}, 100, 100);
   sim.key("alt-8");
   // Reload while on custom layout: custom tree and sparse table with hole+named key must round-trip.
-  CHECK(sim.world.store["ssg.tile"].find("custom") != std::string::npos);
-  CHECK(sim.world.store["ssg.tile"].find("note") != std::string::npos);
+  CHECK(sim.world.store.at("ssg.tile").find("custom") != std::string::npos);
+  CHECK(sim.world.store.at("ssg.tile").find("note") != std::string::npos);
   sim.load();
   // Switch back to bsp and reload: extension fields (ws.extra, ws.sparse) must survive.
   sim.key("alt-1");
-  CHECK(sim.world.store["ssg.tile"].find(R"(["extra"]=42)") != std::string::npos);
-  CHECK(sim.world.store["ssg.tile"].find("note") != std::string::npos);
+  CHECK(sim.world.store.at("ssg.tile").find(R"(["extra"]=42)") != std::string::npos);
+  CHECK(sim.world.store.at("ssg.tile").find("note") != std::string::npos);
   sim.load();
   sim.key("alt-1");
-  CHECK(sim.world.store["ssg.tile"].find(R"(["extra"]=42)") != std::string::npos);
-  CHECK(sim.world.store["ssg.tile"].find(R"(["note"]="keep")") != std::string::npos);
+  CHECK(sim.world.store.at("ssg.tile").find(R"(["extra"]=42)") != std::string::npos);
+  CHECK(sim.world.store.at("ssg.tile").find(R"(["note"]="keep")") != std::string::npos);
 
   // Overriding built-in stack or bsp arrange callbacks must be honored.
   Sim custom_stack("stack", R"(
@@ -658,4 +746,1114 @@ end
   custom_bsp.open(1);
   CHECK(custom_bsp.frame(1).w == doctest::Approx(410));
   CHECK(custom_bsp.frame(1).h == doctest::Approx(310));
+}
+
+TEST_CASE("ssg.tile: minimums constrain the split without rewriting its requested ratio") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.find(1)->min_w = 600;
+  sim.open(2);
+  CHECK(sim.frame(1) == Rect{10, 40, 600, 750});
+  CHECK(sim.frame(2) == Rect{620, 40, 370, 750});
+  check_tiled(sim);
+  auto before = sim.commands;
+  for (int i = 0; i < 10; ++i) sim.run(sim.hook(kWindowState), WindowId{1});
+  CHECK(sim.commands == before + 10);  // saves only, no more writes
+  sim.find(2)->min_w = 500;
+  sim.run(sim.hook(kWindowState), WindowId{2});
+  CHECK(sim.frame(1) == kArea);
+  CHECK(sim.frame(2) == kArea);  // no feasible split, both reachable
+  sim.find(1)->min_w = sim.find(2)->min_w = 0;
+  sim.run(sim.hook(kWindowState), WindowId{1});
+  CHECK(sim.frame(1).w == 485);
+  CHECK(sim.frame(2).w == 485);
+}
+
+TEST_CASE("ssg.tile: nested BSP minimums, maximums and visibility") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.open(3);
+  sim.find(3)->min_w = 630;
+  sim.find(3)->min_h = 410;
+  sim.run(sim.hook(kWindowState), WindowId{3});
+  CHECK(sim.frame(3).w == 630);
+  CHECK(sim.frame(3).h == 410);
+  check_tiled(sim);
+  sim.minimize(3, true);
+  CHECK(sim.frame(1).w == 485);
+  sim.find(1)->max_w = 400;
+  sim.find(1)->max_h = 220;
+  sim.run(sim.hook(kWindowState), WindowId{1});
+  CHECK(sim.frame(1).w == 400);
+  CHECK(sim.frame(1).h == 220);
+}
+
+TEST_CASE("ssg.tile: BSP groups raise without resizing, survive reload and ungroup") {
+  Sim sim("bsp", R"(
+ssg.bind("alt-e", function()
+  local info = tile.explain(ssg.focused().id)
+  assert(info.mode == "tile" and info.layout == "bsp" and #info.group == 2)
+  assert(info.group[1] == 1 and info.group[2] == 2)
+  info.group[1] = 999 -- callers get a copy
+end)
+)");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-c");
+  CHECK(sim.frame(1) == kArea);
+  CHECK(sim.frame(2) == kArea);
+  sim.load();
+  sim.key("alt-e");
+  auto before = sim.commands;
+  sim.key("alt-n");
+  CHECK(sim.world.focused[kApp] == 1);
+  sim.key("alt-p");
+  CHECK(sim.world.focused[kApp] == 2);
+  CHECK(sim.commands == before + 2);
+  sim.open(3);
+  CHECK(sim.frame(1) == sim.frame(2));
+  CHECK_FALSE(overlap(sim.frame(2), sim.frame(3)));
+  sim.minimize(1, true);
+  sim.focus(2);
+  before = sim.commands;
+  sim.key("alt-n");
+  CHECK(sim.commands == before);
+  sim.minimize(1, false);
+  sim.key("alt-v");
+  check_tiled(sim);
+  sim.key("alt-u");
+  CHECK(sim.frame(1) == sim.frame(2));
+  sim.key("alt-r");
+  check_tiled(sim);
+}
+
+TEST_CASE("ssg.tile: a group survives closure of its representative and follows an adjacent move") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-c");
+  sim.open(3);
+  sim.focus(2);
+  sim.key("alt-l");
+  CHECK(sim.frame(2) == sim.frame(1));
+  CHECK(sim.frame(3).x == 10);
+  sim.close(1);
+  check_tiled(sim);
+  sim.close(2);
+  CHECK(sim.frame(3) == kArea);
+  CHECK(sim.world.store.at("ssg.tile").find("tabs") == std::string::npos);
+}
+
+TEST_CASE("ssg.tile: directional focus skips a differently sized member of the same group") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-c");
+  sim.find(2)->max_w = 200;
+  sim.open(3);
+  sim.focus(2);
+  REQUIRE(sim.frame(2).w < sim.frame(1).w);
+  sim.key("alt-shift-l");
+  CHECK(sim.world.focused[kApp] == 3);
+}
+
+TEST_CASE("ssg.tile: property: groups and history survive changes of membership, visibility and focus") {
+  for (unsigned seed = 1; seed <= 8; ++seed) {
+    CAPTURE(seed);
+    Sim sim("bsp", R"(
+ssg.bind("alt-e", function()
+  local windows, ids = ssg.windows(), {}
+  for _, w in ipairs(windows) do ids[w.id] = w end
+  for _, w in ipairs(windows) do
+    local group = tile.explain(w.id).group
+    local seen = {}
+    for _, id in ipairs(group or {}) do
+      assert(ids[id] and not seen[id])
+      seen[id] = true
+      local other = tile.explain(id).group
+      assert(#other == #group and other[1] == group[1])
+      if not w.minimized and not ids[id].minimized then
+        local a, b = w.frame, ids[id].frame
+        assert(a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h)
+      end
+    end
+    assert(not group or seen[w.id])
+  end
+end)
+)");
+    std::mt19937 rng(seed);
+    WindowId next = 1;
+    constexpr std::string_view keys[] = {"alt-c", "alt-v", "alt-g", "alt-l", "alt-h", "alt-u", "alt-r", "alt-b"};
+    for (int step = 0; step < 40; ++step) {
+      CAPTURE(step);
+      auto& windows = sim.world.windows;
+      const auto action = rng() % 13;
+      if (windows.size() < 3 || (action == 0 && windows.size() < 8)) {
+        sim.open(next++);
+      } else {
+        const auto& w = windows[rng() % windows.size()];
+        if (action == 1) {
+          sim.close(w.id);
+        } else if (action == 2) {
+          sim.load();
+        } else if (action == 3 || w.minimized) {
+          sim.minimize(w.id, !w.minimized);
+        } else {
+          sim.focus(w.id);
+          sim.key(keys[rng() % std::size(keys)]);
+        }
+      }
+      sim.key("alt-e");
+      for (auto& w : windows) {
+        if (!w.minimized) CHECK(inside(w.frame, kArea));
+      }
+    }
+  }
+}
+
+TEST_CASE("ssg.tile: undo and redo preserve BSP, floating, zoom and stack state") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  auto initial = sim.frame(2);
+  sim.key("alt-g");
+  auto grown = sim.frame(2);
+  CHECK(grown != initial);
+  sim.key("alt-f");
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == grown);
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == initial);
+  sim.key("alt-r");
+  CHECK(sim.frame(2) == grown);
+  sim.key("alt-space");
+  CHECK(sim.frame(1) == kArea);
+  sim.key("alt-r");  // new action cleared redo
+  CHECK(sim.frame(1) == kArea);
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == grown);
+  check_tiled(sim);
+  sim.key("alt-3");
+  CHECK(sim.frame(1) == kArea);
+  sim.key("alt-h");
+  CHECK(sim.frame(2) == Rect{10, 40, 485, 750});
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == kArea);
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == grown);
+  check_tiled(sim);
+}
+
+TEST_CASE("ssg.tile: history is bounded and refuses to resize newly admitted windows") {
+  Sim sim("bsp", "", "history=1");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-g");
+  auto grown = sim.frame(2);
+  sim.key("alt-b");
+  sim.key("alt-u");
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == grown);
+  sim.key("alt-b");
+  sim.close(2);
+  sim.open(2);
+  sim.find(2)->generation = 99;
+  int before = sim.commands;
+  sim.key("alt-u");
+  CHECK(sim.commands == before);
+  check_tiled(sim);
+}
+
+TEST_CASE("ssg.tile: undoing a manual snap or zoom restores only the floating app's frame") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2, 2);
+  auto initial = sim.frame(2);
+  sim.key("alt-h");
+  auto snapped = sim.frame(2);
+  CHECK(snapped != initial);
+  sim.key("alt-f");
+  CHECK(sim.frame(2) == kArea);
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == snapped);
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == initial);
+  sim.key("alt-r");
+  sim.key("alt-r");
+  CHECK(sim.frame(2) == kArea);
+  sim.key("alt-f");
+  CHECK(sim.frame(2) == snapped);
+  CHECK(sim.frame(1) == kArea);
+}
+
+TEST_CASE("ssg.tile: undo on one display leaves another display untouched and skips closed ids") {
+  Sim sim("bsp");
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-g");
+  sim.open(3, kApp, {1200, 200, 300, 300});
+  sim.open(4, kApp, {1200, 200, 300, 300});
+  sim.key("alt-g");
+  auto second = sim.frame(4);
+  sim.focus(1);
+  sim.key("alt-u");
+  CHECK(sim.frame(1).w == 485);
+  CHECK(sim.frame(4) == second);
+  sim.close(4);
+  sim.focus(3);
+  sim.key("alt-u");
+  CHECK(sim.frame(3).w == 980);
+  CHECK(sim.world.windows.size() == 3);
+}
+
+TEST_CASE("ssg.tile: undo and redo share one bounded history across displays") {
+  Sim sim("bsp", "", "history=1");
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-g");
+  sim.key("alt-u");
+  sim.open(3, kApp, {1200, 200, 300, 300});
+  sim.open(4, kApp, {1200, 200, 300, 300});
+  sim.key("alt-g");
+  sim.focus(2);
+  sim.key("alt-r");  // evicted by the edit on display 2
+  CHECK(sim.frame(2).w == 485);
+  sim.focus(4);
+  sim.key("alt-u");
+  CHECK(sim.frame(4).w == 485);
+}
+
+TEST_CASE("ssg.tile: discrete scroll keeps all columns inside the display") {
+  Sim sim("scroll");
+  for (WindowId id = 1; id <= 6; ++id) sim.open(id);
+  CHECK(sim.frame(6).x == 505);
+  for (WindowId id = 1; id <= 5; ++id) CHECK(sim.frame(id).x == 10);
+  sim.key("alt-s");
+  CHECK(sim.world.focused[kApp] == 5);
+  sim.key("alt-s");
+  CHECK(sim.world.focused[kApp] == 4);
+  CHECK(sim.frame(4).x == 10);
+  CHECK(sim.frame(5).x == 505);
+  for (const auto& w : sim.world.windows) CHECK(inside(w.frame, kArea));
+  sim.key("alt-shift-l");
+  CHECK(sim.world.focused[kApp] == 5);
+  sim.minimize(6, true);
+  sim.key("alt-shift-l");
+  CHECK(sim.world.focused[kApp] == 1);
+  sim.find(4)->min_w = 600;  // too wide for two columns, even while in the overflow
+  sim.run(sim.hook(kWindowState), WindowId{4});
+  for (const auto& w : sim.world.windows) {
+    if (!w.minimized) CHECK(w.frame == kArea);
+  }
+  sim.minimize(4, true);
+  CHECK(sim.frame(1).w == 485);
+}
+
+TEST_CASE("ssg.tile: UUID display defaults, collisions and single-window sizing") {
+  Sim sim("stack", "", R"(displays = { ["studio"] = { layout="bsp", single={width=0.75,max_width=700} } })");
+  sim.world.screens.front().uuid = "studio";
+  sim.open(1);
+  CHECK(sim.frame(1) == Rect{150, 40, 700, 750});
+  sim.open(2);
+  check_tiled(sim);
+  sim.key("alt-g");
+  auto right = sim.frame(2);
+  sim.world.screens.front().id = 21;
+  sim.load();
+  sim.minimize(2, true);
+  CHECK(sim.frame(1).w == 700);
+  sim.find(1)->max_w = 400;
+  sim.run(sim.hook(kWindowState), WindowId{1});
+  CHECK(sim.frame(1) == Rect{300, 40, 400, 750});
+  sim.find(1)->max_w = 0;
+  sim.minimize(2, false);
+  CHECK(sim.frame(2) == right);
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop, "studio"});
+  sim.open(3, kApp, {1200, 200, 300, 300});
+  CHECK(sim.frame(3).w == 980);  // ambiguous UUID, no display override
+}
+
+TEST_CASE("ssg.tile: first matching rule wins and ignored windows are hands-off") {
+  Sim sim("bsp", R"(
+ssg.bind("alt-e", function()
+  local a, b = tile.explain(1), tile.explain(2)
+  assert(a.mode=="ignore" and a.rule==1 and a.reason=="rule")
+  assert(b.mode=="float" and b.rule==2)
+  assert(not tile.explain(999))
+end)
+)",
+          R"(rules={
+  {app="a.b", title="^Preview", mode="ignore"},
+  {subrole="AXFixture", mode="float"}
+})");
+  sim.existing(1);
+  sim.existing(2);
+  sim.find(1)->title = "Preview 1";
+  sim.find(1)->subrole = sim.find(2)->subrole = "AXFixture";
+  sim.run(sim.hook(kWindowCreated), WindowId{1});
+  sim.run(sim.hook(kWindowCreated), WindowId{2});
+  sim.focus(1);
+  sim.key("alt-h");
+  sim.key("alt-f");
+  sim.key("alt-e");
+  CHECK(sim.commands == 0);
+  sim.open(3);
+  CHECK(sim.frame(3) == kArea);
+  CHECK(sim.frame(1).w == 300);
+  CHECK(sim.frame(2).w == 300);
+}
+
+TEST_CASE("ssg.tile: an infeasible nested split stacks only the constrained branch") {
+  Sim sim("bsp");
+  for (WindowId id : {1, 2, 3}) sim.existing(id);
+  sim.world.store.set("ssg.tile", R"({spaces={["d5:1"]={layout="bsp",order={1,2,3},
+      tree={dir="h",ratio=0.5,a={id=1},b={dir="h",ratio=0.5,a={id=2},b={id=3}}}}}})");
+  sim.load();
+  sim.find(1)->min_w = 200;
+  for (double minimum : {400, 500}) {
+    sim.find(2)->min_w = sim.find(3)->min_w = minimum;
+    sim.run(sim.hook(kWindowState), WindowId{2});
+    CHECK(sim.frame(2).w >= minimum);
+    CHECK(sim.frame(2) == sim.frame(3));
+    CHECK_FALSE(overlap(sim.frame(1), sim.frame(2)));
+    CHECK(sim.frame(1).w >= 200);
+  }
+  sim.find(2)->min_w = sim.find(3)->min_w = 0;
+  sim.run(sim.hook(kWindowState), WindowId{2});
+  check_tiled(sim);
+  CHECK(sim.frame(1).w == 485);
+}
+
+TEST_CASE("ssg.tile: a same-Space drag reflows both displays without a synthetic undo step") {
+  Sim sim("bsp");
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
+  sim.open(1);
+  sim.open(2);
+  sim.drag(2, {1200, 40, 485, 750}, 1300, 80);
+  CHECK(sim.frame(1) == kArea);
+  CHECK(sim.frame(2) == Rect{1010, 40, 980, 750});
+  sim.open(3);
+  sim.drag(3, {1200, 40, 485, 750}, 1300, 80);
+  CHECK(sim.frame(1) == kArea);
+  CHECK(sim.frame(2) == Rect{1010, 40, 485, 750});
+  CHECK(sim.frame(3) == Rect{1505, 40, 485, 750});
+  int before = sim.commands;
+  sim.key("alt-u");
+  CHECK(sim.commands == before);
+}
+
+TEST_CASE("ssg.tile: a drag within a group never swaps with a tabmate or consumes undo") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-c");
+  sim.drag(2, {22, 45, 980, 750}, 150, 80);
+  CHECK(sim.world.store.at("ssg.tile").find("order={1,2,") != std::string::npos);
+  sim.key("alt-u");
+  check_tiled(sim);
+}
+
+TEST_CASE("ssg.tile: a scroll creation batch preserves sparse window order and the last anchor") {
+  Sim sim("scroll");
+  for (WindowId id : {911, 2, 33, 4}) sim.existing(id);
+  sim.focus(4);
+  std::size_t index = 0;
+  std::map<WindowId, double> x;
+  for (WindowId id : {911, 2, 33, 4}) {
+    auto out = sim.lua.call(sim.hook(kWindowCreated), sim.world, std::chrono::milliseconds(500), id, std::nullopt,
+                            config::Batch{55, ++index, 4});
+    REQUIRE_MESSAGE(out, out.error());
+    if (index < 4) CHECK(out->empty());
+    for (const auto& cmd : *out) {
+      if (const auto* frame = std::get_if<WindowFrame>(&cmd)) x[frame->id] = frame->x;
+      if (const auto* save = std::get_if<StoreSet>(&cmd)) sim.world.store.set(save->key, save->value);
+    }
+  }
+  CHECK(sim.world.store.at("ssg.tile").find("order={911,2,33,4,") != std::string::npos);
+  CHECK(x.size() == 4);
+  CHECK(x[4] == 505);
+  CHECK(x[33] == 10);
+}
+
+TEST_CASE("ssg.tile: stack relaxes single sizing on open or restore without replacing a manual snap") {
+  Sim sim("stack", "", "single={max_width=700}");
+  sim.open(1);
+  CHECK(sim.frame(1).w == 700);
+  sim.load();
+  sim.open(2);
+  CHECK(sim.frame(1) == kArea);
+  sim.minimize(2, true);
+  CHECK(sim.frame(1).w == 700);
+  sim.minimize(2, false);
+  CHECK(sim.frame(1) == kArea);
+  sim.focus(1);
+  sim.key("alt-h");
+  auto snapped = sim.frame(1);
+  sim.minimize(2, true);
+  CHECK(sim.frame(1) == snapped);
+  sim.minimize(2, false);
+  CHECK(sim.frame(1) == snapped);
+  sim.open(3);
+  CHECK(sim.frame(1) == snapped);
+}
+
+TEST_CASE("ssg.tile: a temporarily blocked undo can be retried") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-g");
+  auto grown = sim.frame(2);
+  sim.dock_height(88);
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == grown);
+  sim.dock_height(0);
+  sim.open(3);
+  int before = sim.commands;
+  sim.key("alt-u");
+  CHECK(sim.commands == before);
+  sim.close(3);
+  sim.focus(2);
+  sim.key("alt-u");
+  CHECK(sim.frame(2).w == 485);
+
+  sim.key("alt-3");
+  sim.key("alt-h");
+  sim.minimize(2, true);
+  sim.key("alt-u");
+  sim.minimize(2, false);
+  sim.key("alt-u");
+  CHECK(sim.frame(2) == kArea);
+}
+
+TEST_CASE("ssg.tile: history replay removes an old membership on another display") {
+  Sim sim("stack");
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
+  constexpr WindowId id = 74235;
+  sim.open(1);
+  sim.open(id);
+  sim.key("alt-1");
+  sim.find(id)->frame.x += 1000;
+  sim.key("alt-tab");
+  sim.find(id)->frame.x -= 1000;
+  sim.focus(1);
+  sim.key("alt-u");
+  const auto& saved = sim.world.store.at("ssg.tile");
+  REQUIRE(saved.find("74235") != std::string::npos);
+  CHECK(saved.find("74235") == saved.rfind("74235"));
+  CHECK(sim.frame(id) == kArea);
+}
+
+TEST_CASE("ssg.tile: 32-step undo and redo round-trip preserves exact frames and order on medium BSP") {
+  Sim sim("bsp");
+  constexpr std::size_t count = 36;
+  for (WindowId i = 0; i < count; ++i) sim.open(1001 + i * 17);
+  auto snapshot = [&] {
+    std::map<WindowId, Rect> frames;
+    for (const auto& w : sim.world.windows) frames[w.id] = w.frame;
+    const auto& saved = sim.world.store.at("ssg.tile");
+    auto pos = saved.find("order={");
+    REQUIRE(pos != std::string::npos);
+    auto end = saved.find('}', pos);
+    REQUIRE(end != std::string::npos);
+    return std::pair{std::move(frames), saved.substr(pos, end - pos + 1)};
+  };
+  std::vector<decltype(snapshot())> history{snapshot()};
+  constexpr std::string_view edits[] = {"alt-g", "alt-l", "alt-f", "alt-f", "alt-space", "alt-space", "alt-h", "alt-b"};
+  for (std::size_t iter = 0; history.size() <= 32; ++iter) {
+    REQUIRE(iter < 200);
+    auto step = history.size() - 1;
+    auto index = step % std::size(edits);
+    // Float the first, last and intermediate entries. Keep focus to unfloat.
+    if (index == 4)
+      sim.focus(sim.world.windows[step == 4 ? 0 : (step == 12 ? count - 1 : step)].id);
+    else if (index != 5 && index != 7)
+      sim.focus(sim.world.windows[(iter * 5) % count].id);
+    auto before = sim.commands;
+    sim.key(edits[index]);
+    if (sim.commands > before) history.push_back(snapshot());  // moves at the edge can be no-ops
+  }
+  for (std::size_t step = 32; step > 0; --step) {
+    CAPTURE(step);
+    sim.key("alt-u");
+    CHECK(snapshot() == history[step - 1]);
+  }
+  for (std::size_t step = 1; step <= 32; ++step) {
+    CAPTURE(step);
+    sim.key("alt-r");
+    CHECK(snapshot() == history[step]);
+  }
+  for (int i = 0; i < 10; ++i) sim.key("alt-u");
+  CHECK(snapshot() == history[22]);
+  sim.focus(sim.world.windows[0].id);
+  sim.key("alt-g");
+  auto branched = snapshot();
+  sim.key("alt-r");
+  CHECK(snapshot() == branched);
+  sim.key("alt-u");
+  CHECK(snapshot() == history[22]);
+}
+
+TEST_CASE("ssg.tile: ungrouping the group representative and corner-resizing round-trip through undo and redo") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.open(3);
+  sim.open(4);
+  check_tiled(sim);
+
+  // Drag window 1's bottom-right corner to adjust both horizontal and vertical splits at once.
+  Rect before_resize_1 = sim.frame(1);
+  Rect before_resize_2 = sim.frame(2);
+  Rect before_resize_3 = sim.frame(3);
+  Rect before_resize_4 = sim.frame(4);
+  sim.drag(1, {before_resize_1.x, before_resize_1.y, before_resize_1.w + 80, before_resize_1.h + 60},
+           before_resize_1.x + before_resize_1.w + 80, before_resize_1.y + before_resize_1.h + 60);
+  check_tiled(sim);
+  Rect after_resize_1 = sim.frame(1);
+  CHECK(after_resize_1.w != before_resize_1.w);
+  CHECK(after_resize_1.h != before_resize_1.h);
+  sim.key("alt-u");
+  CHECK(sim.frame(1) == before_resize_1);
+  CHECK(sim.frame(2) == before_resize_2);
+  CHECK(sim.frame(3) == before_resize_3);
+  CHECK(sim.frame(4) == before_resize_4);
+  sim.key("alt-r");
+  CHECK(sim.frame(1) == after_resize_1);
+
+  // Group window 2 into window 1, then focus the representative (window 1) and ungroup it.
+  sim.focus(2);
+  sim.key("alt-c");
+  REQUIRE(sim.frame(1) == sim.frame(2));
+  Rect grouped_1 = sim.frame(1);
+  sim.focus(1);
+  sim.key("alt-v");
+  CHECK_FALSE(overlap(sim.frame(1), sim.frame(2)));
+  check_tiled(sim);
+  Rect ungrouped_1 = sim.frame(1);
+  Rect ungrouped_2 = sim.frame(2);
+
+  // Undo restores the group; redo restores the split without mutating shared group leaves.
+  sim.key("alt-u");
+  CHECK(sim.frame(1) == grouped_1);
+  CHECK(sim.frame(2) == grouped_1);
+  sim.key("alt-r");
+  CHECK(sim.frame(1) == ungrouped_1);
+  CHECK(sim.frame(2) == ungrouped_2);
+}
+
+TEST_CASE("ssg.tile: history pruning of closed windows leaves earlier shared checkpoints intact") {
+  Sim sim("bsp");
+  for (WindowId id = 1; id <= 24; ++id) sim.open(id);
+  sim.focus(1);
+  sim.key("alt-g");
+  sim.focus(2);
+  sim.key("alt-l");
+  sim.focus(3);
+  sim.key("alt-g");
+  // Close a window that existed in all three checkpoints, then undo across all three.
+  sim.close(10);
+  check_tiled(sim);
+  sim.focus(1);
+  sim.key("alt-u");
+  check_tiled(sim);
+  sim.key("alt-u");
+  check_tiled(sim);
+  sim.key("alt-u");
+  check_tiled(sim);
+  // Redo back through all three steps and confirm no closed id leaks back into store.
+  for (int i = 0; i < 3; ++i) {
+    sim.key("alt-r");
+    check_tiled(sim);
+  }
+  const auto& saved = sim.world.store.at("ssg.tile");
+  CHECK(saved.find("id=10}") == std::string::npos);
+}
+
+TEST_CASE("ssg.tile: bounded live history shares unchanged BSP state without leaking on eviction") {
+  Sim sim("bsp", R"(
+ssg.bind("alt-m", function()
+  collectgarbage("collect")
+  collectgarbage("collect")
+  ssg.run("store.set", { key = "heap", value = tostring(collectgarbage("count")) })
+end)
+)");
+  constexpr std::size_t count = 128;
+  for (WindowId i = 0; i < count; ++i) {
+    sim.existing(1010 + i * 101);
+    sim.world.windows.back().generation = i + 1;
+  }
+  sim.focus(sim.world.windows.front().id);
+  for (std::size_t i = 0; i < count; ++i)
+    sim.run(sim.hook(kWindowCreated), sim.world.windows[i].id, std::nullopt, {1, i + 1, count});
+  auto heap_kb = [&]() {
+    sim.key("alt-m");
+    return std::stod(sim.world.store.at("heap"));
+  };
+  auto run_edits = [&](std::size_t steps) {
+    constexpr std::string_view edits[] = {"alt-g", "alt-l", "alt-f", "alt-f", "alt-h", "alt-b"};
+    for (std::size_t i = 0; i < steps; ++i) {
+      sim.focus(sim.world.windows[(i * 11) % count].id);
+      sim.key(edits[i % std::size(edits)]);
+    }
+  };
+  const double base = heap_kb();
+  run_edits(32);
+  const double after_32 = heap_kb();
+  // Independent copies of the same layout used about 450 KiB for this history.
+  CHECK(after_32 - base < 128.0);
+  // Evicting multiple full history windows must keep retained heap bounded.
+  run_edits(96);
+  const double after_128 = heap_kb();
+  CHECK(after_128 < after_32 + 64.0);
+}
+
+TEST_CASE("ssg.tile: predictive drop zones match a real release and leave the layout alone") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  auto left = sim.frame(1), right = sim.frame(2);
+  auto dragged = left;
+  dragged.x += 40;
+  sim.find(1)->frame = dragged;
+  auto saved = sim.world.store.at("ssg.tile");
+  for (int i = 0; i < 5; ++i) {
+    auto zones = sim.lua.drop_zones(1, sim.world);
+    REQUIRE_MESSAGE(zones, zones.error());
+    REQUIRE(zones->size() == 2);
+    CHECK(zones->front().id == 1);
+    CHECK(zones->front().frame == left);
+    CHECK(zones->back().id == 2);
+    CHECK(zones->back().frame == right);
+  }
+  CHECK_FALSE(sim.status().can_undo);
+  CHECK(sim.world.store.at("ssg.tile") == saved);
+  sim.drag(1, dragged, right.x, right.y);
+  CHECK(sim.frame(1) == right);
+  CHECK(sim.frame(2) == left);
+  REQUIRE(sim.status().can_undo);
+  sim.apply(sim.lua.tile_action("undo", sim.world));
+  CHECK(sim.frame(1) == left);
+  REQUIRE(sim.status().can_redo);
+  sim.apply(sim.lua.tile_action("redo", sim.world));
+  CHECK(sim.frame(1) == right);
+}
+
+TEST_CASE("ssg.tile: no preview for resizing, hidden targets, floats, other displays or a shared source tile") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.open(3, 2);
+  auto empty = [&](WindowId id) {
+    auto zones = sim.lua.drop_zones(id, sim.world);
+    REQUIRE_MESSAGE(zones, zones.error());
+    CHECK(zones->empty());
+  };
+  empty(3);
+  empty(999);
+  sim.find(1)->frame.w += 3;
+  empty(1);
+  sim.find(1)->frame.w -= 3;
+  sim.find(2)->minimized = true;
+  empty(1);
+  sim.find(2)->minimized = false;
+  sim.find(1)->fullscreen = true;
+  empty(1);
+  sim.find(1)->fullscreen = false;
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
+  sim.find(1)->frame.x += 1000;
+  empty(1);
+  sim.find(1)->frame.x -= 1000;
+  sim.focus(2);
+  sim.key("alt-c");
+  empty(1);
+  sim.open(4);
+  auto zones = sim.lua.drop_zones(1, sim.world);
+  REQUIRE(zones);
+  REQUIRE(zones->size() == 2);
+  CHECK(zones->back().id == 4);
+  sim.focus(1);
+  sim.key("alt-space");
+  empty(1);
+  sim.apply(sim.lua.tile_action("stack", sim.world));
+  empty(2);
+}
+
+TEST_CASE("ssg.tile: drop prediction doesn't admit a previously unseen window") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.existing(8357);
+  auto zones = sim.lua.drop_zones(1, sim.world);
+  REQUIRE(zones);
+  REQUIRE(zones->size() == 3);
+  sim.world.windows.pop_back();
+  sim.world.homes.erase(8357);
+  sim.key("alt-b");
+  CHECK_FALSE(sim.world.store.at("ssg.tile").contains("8357"));
+  check_tiled(sim);
+}
+
+TEST_CASE("ssg.tile: menu status and actions follow the focused display and replay guards") {
+  Sim sim("stack");
+  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
+  sim.open(1);
+  sim.open(2);
+  sim.open(3, kApp, {1100, 100, 400, 300});
+  sim.open(4, 2);
+  sim.focus(1);
+  auto info = sim.status();
+  CHECK(info.layout == "stack");
+  CHECK(info.managed == 2);
+  CHECK(info.display == 1);
+  CHECK_FALSE(info.can_undo);
+  sim.apply(sim.lua.tile_action("bsp", sim.world));
+  CHECK(sim.status().layout == "bsp");
+  CHECK(sim.status().can_undo);
+  sim.dock_height(80);
+  CHECK_FALSE(sim.status().can_undo);
+  sim.dock_height(0);
+  CHECK(sim.status().can_undo);
+  sim.focus(3);
+  info = sim.status();
+  CHECK(info.layout == "stack");
+  CHECK(info.managed == 1);
+  CHECK(info.display == 2);
+  CHECK_FALSE(info.can_undo);
+  sim.apply(sim.lua.tile_action("scroll", sim.world));
+  CHECK(sim.status().layout == "scroll");
+  sim.focus(1);
+  CHECK(sim.status().layout == "bsp");
+  sim.apply(sim.lua.tile_action("undo", sim.world));
+  CHECK(sim.status().layout == "stack");
+  CHECK(sim.status().can_redo);
+  CHECK(sim.frame(3) == Rect{1010, 40, 980, 750});
+}
+
+TEST_CASE("ssg.tile: resume keeps stack snaps and tiles only new eligible windows") {
+  Sim sim("stack");
+  sim.open(1);
+  sim.key("alt-h");
+  const auto snap = sim.frame(1);
+  const auto before = config::lifetimes(sim.world);
+  sim.existing(2);
+  sim.existing(3);
+  sim.find(3)->pid = 2;
+  sim.apply(sim.lua.reconcile(sim.world, &before));
+  CHECK(sim.frame(1) == snap);
+  CHECK(sim.frame(2) == kArea);
+  CHECK(sim.frame(3) == Rect{200, 200, 300, 300});
+  CHECK(sim.status().can_undo);
+  sim.apply(sim.lua.tile_action("undo", sim.world));
+  CHECK(sim.frame(1) == kArea);
+  auto commands = sim.commands;
+  sim.apply(sim.lua.reconcile(sim.world));
+  CHECK(sim.commands == commands);
+}
+
+TEST_CASE("ssg.tile: a reload during pause preserves groups and does not float a recycled id") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-c");
+  sim.open(3);
+  sim.key("alt-space");
+  const auto before = config::lifetimes(sim.world);
+  sim.find(3)->generation = 100;
+  sim.load();
+  sim.apply(sim.lua.reconcile(sim.world, &before));
+  CHECK(sim.frame(1) == sim.frame(2));
+  CHECK_FALSE(overlap(sim.frame(1), sim.frame(3)));
+  CHECK(sim.status().managed == 3);
+  CHECK_FALSE(sim.status().can_undo);
+  sim.focus(1);
+  sim.key("alt-n");
+  CHECK(sim.world.focused.at(kApp) == 2);
+}
+
+TEST_CASE("ssg.tile: reconciliation preserves off-Desktop membership, ratios and eligible history") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-g");
+  const auto original = sim.frame(2);
+  auto elsewhere = sim.world.windows;
+  sim.world.elsewhere = {{1, 0}, {2, 0}};
+  sim.world.windows.clear();
+  sim.world.screens.front().space = kDesktop + 1;
+  sim.existing(3);
+  sim.find(3)->space = kDesktop + 1;
+  sim.focus(3);
+  sim.apply(sim.lua.reconcile(sim.world));
+  CHECK(sim.frame(3) == Rect{200, 200, 300, 300});  // unconfigured Desktop
+  CHECK_FALSE(sim.status().can_undo);
+  sim.world.windows = elsewhere;
+  sim.world.elsewhere = {{3, 0}};
+  sim.world.screens.front().space = kDesktop;
+  sim.focus(2);
+  sim.find(2)->frame = kArea;
+  sim.apply(sim.lua.reconcile(sim.world));
+  CHECK(sim.frame(2) == original);
+  CHECK(sim.status().can_undo);
+  sim.apply(sim.lua.tile_action("undo", sim.world));
+  CHECK(sim.frame(2).w == 485);
+}
+
+TEST_CASE("ssg.tile: drag_preview can be disabled independently of actual swaps") {
+  Sim sim("bsp", "", "drag_preview=false");
+  sim.open(1);
+  sim.open(2);
+  auto left = sim.frame(1), right = sim.frame(2);
+  auto zones = sim.lua.drop_zones(1, sim.world);
+  REQUIRE(zones);
+  CHECK(zones->empty());
+  sim.drag(1, {400, 40, left.w, left.h}, 600, 70);
+  CHECK(sim.frame(1) == right);
+  CHECK(sim.frame(2) == left);
+}
+
+TEST_CASE("ssg.tile: a scroll drag swaps visible columns without pulling the viewport along") {
+  for (WindowId source : {3, 4}) {
+    CAPTURE(source);
+    Sim sim("scroll");
+    for (WindowId id = 1; id <= 5; ++id) sim.open(id);
+    sim.key("alt-s");
+    sim.key("alt-s");  // 3 and 4 are visible, 1 and 2 overlap 3, 5 overlaps 4
+    auto left = sim.frame(3), right = sim.frame(4);
+    WindowId other = source == 3 ? 4 : 3;
+    auto expected = sim.frame(other);
+    auto zones = sim.lua.drop_zones(source, sim.world);
+    REQUIRE_MESSAGE(zones, zones.error());
+    REQUIRE(zones->size() >= 2);
+    const auto& target = zones->at(1);
+    CHECK(target.id == other);
+    CHECK(target.frame == expected);
+    sim.drag(source, expected, expected.x + 50, expected.y + 40);
+    CHECK(sim.frame(source) == target.landing.value_or(target.frame));
+    CHECK(sim.frame(3) == right);
+    CHECK(sim.frame(4) == left);
+    sim.key("alt-u");
+    CHECK(sim.frame(3) == left);
+    CHECK(sim.frame(4) == right);
+  }
+}
+
+TEST_CASE("ssg.tile: a BSP drag hit-tests the old cell and previews the constrained landing frame") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.find(1)->generation = 101;
+  sim.find(2)->generation = 102;
+  SUBCASE("a minimum on the source moves the split") {
+    sim.find(1)->min_w = 600;
+  }
+  SUBCASE("a minimum on the target gives the source less room") {
+    sim.find(2)->min_w = 600;
+  }
+  SUBCASE("maximum sizes cap the source inside the destination") {
+    sim.find(1)->max_w = 320;
+    sim.find(1)->max_h = 300;
+  }
+  sim.run(sim.hook(kWindowState), WindowId{1});
+  auto before = sim.frame(1), hit = sim.frame(2);
+  auto zones = sim.lua.drop_zones(1, sim.world);
+  REQUIRE_MESSAGE(zones, zones.error());
+  REQUIRE(zones->size() == 2);
+  CHECK(zones->front().generation == 101);
+  const auto& target = zones->back();
+  CHECK(target.generation == 102);
+  CHECK(target.frame == hit);
+  sim.drag(1, {300, 50, before.w, before.h}, hit.x + 50, hit.y + 40);
+  CHECK(sim.frame(1) != hit);
+  CHECK(sim.frame(1) == target.landing.value_or(target.frame));
+}
+
+TEST_CASE("ssg.tile: large trees keep cheap previews and skip unbounded trial swaps") {
+  Sim sim("bsp");
+  for (WindowId id = 1; id <= 128; ++id) sim.existing(id);
+  sim.focus(1);
+  sim.key("alt-1");
+  auto ordinary = sim.lua.drop_zones(1, sim.world);
+  REQUIRE(ordinary);
+  CHECK(ordinary->size() == 128);
+  sim.find(1)->min_w = 300;
+  auto constrained = sim.lua.drop_zones(1, sim.world);
+  REQUIRE(constrained);
+  CHECK(constrained->empty());
+}
+
+TEST_CASE("ssg.tile: fractional hit-test boundaries preview the actual rounded window frame") {
+  Sim sim("bsp");
+  sim.world.screens.front().visible.w = 1001;
+  sim.open(1);
+  sim.open(2);
+  auto zones = sim.lua.drop_zones(1, sim.world);
+  REQUIRE(zones);
+  REQUIRE(zones->size() == 2);
+  const auto& target = zones->back();
+  CHECK(target.frame.x == 505.5);
+  REQUIRE(target.landing);
+  CHECK(target.landing->x == 506);
+  auto dragged = sim.frame(1);
+  dragged.x += 100;
+  sim.drag(1, dragged, target.frame.x, 80);
+  CHECK(sim.frame(1) == *target.landing);
+}
+
+TEST_CASE("ssg.tile: keyboard swaps use the adjacent visible scroll column and keep the viewport") {
+  Sim sim("scroll");
+  for (WindowId id = 1; id <= 4; ++id) sim.open(id);
+  const auto left = sim.frame(3), right = sim.frame(4);
+  sim.key("alt-h");
+  CHECK(sim.frame(4) == left);
+  CHECK(sim.frame(3) == right);
+  CHECK(sim.frame(1) == left);
+  sim.key("alt-u");
+  sim.key("alt-tab");  // cycle from 4 to 1, anchoring 1 at the left
+  REQUIRE(sim.world.focused.at(kApp) == 1);
+  sim.key("alt-l");
+  CHECK(sim.frame(1) == right);
+  CHECK(sim.frame(2) == left);
+  sim.key("alt-u");
+  CHECK(sim.frame(1) == left);
+  CHECK(sim.frame(2) == right);
+}
+
+TEST_CASE("ssg.tile: drags and resizes while zoomed cannot edit the underlying BSP or history") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  SUBCASE("ungrouped") {}
+  SUBCASE("with another group member under the zoomed window") {
+    sim.key("alt-c");
+    sim.open(3);
+    sim.focus(2);
+  }
+  auto one = sim.frame(1), two = sim.frame(2);
+  sim.key("alt-f");
+  REQUIRE(sim.frame(2) == kArea);
+  auto saved = sim.world.store.at("ssg.tile");
+  CHECK(sim.lua.drop_zones(1, sim.world).value().empty());
+  sim.drag(1, {450, 40, one.w, one.h}, 800, 100);
+  CHECK(sim.frame(1) == one);
+  CHECK(sim.world.store.at("ssg.tile") == saved);
+  sim.drag(2, {150, 40, 840, 750}, 160, 120);
+  CHECK(sim.frame(2) == kArea);
+  CHECK(sim.world.store.at("ssg.tile") == saved);
+  sim.key("alt-u");  // directly undoes the zoom
+  CHECK(sim.frame(1) == one);
+  CHECK(sim.frame(2) == two);
+}
+
+TEST_CASE("ssg.tile: balance leaves untouched stack windows, redo and custom layouts alone") {
+  Sim sim("stack");
+  sim.existing(1);
+  auto initial = sim.frame(1);
+  sim.open(2);
+  sim.key("alt-h");
+  sim.key("alt-u");
+  REQUIRE(sim.status().can_redo);
+  int before = sim.commands;
+  sim.key("alt-b");
+  CHECK(sim.commands == before);
+  CHECK(sim.frame(1) == initial);
+  CHECK(sim.status().can_redo);
+
+  Sim custom("stack", R"(
+tile.layouts.custom = {add=function(ws) ws.tree = {kind="custom"} end, arrange=tile.layouts.stack.arrange}
+ssg.bind("alt-9", function() tile.layout("custom") end)
+)");
+  custom.key("alt-9");
+  custom.open(1);
+  before = custom.commands;
+  custom.key("alt-b");
+  CHECK(custom.commands == before);
+  CHECK_FALSE(custom.world.store.at("ssg.tile").contains("ratio="));
+}
+
+TEST_CASE("ssg.tile: floating a suspended window cannot change its membership or issue a frame") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.open(2);
+  sim.key("alt-g");
+  auto saved = sim.world.store.at("ssg.tile");
+  SUBCASE("fullscreen") {
+    sim.find(2)->fullscreen = true;
+  }
+  SUBCASE("minimized") {
+    sim.find(2)->minimized = true;
+  }
+  SUBCASE("hidden") {
+    sim.world.apps.front().hidden = true;
+  }
+  int before = sim.commands;
+  sim.key("alt-space");
+  CHECK(sim.commands == before);
+  CHECK(sim.world.store.at("ssg.tile") == saved);
+
+  Sim stack("stack");
+  stack.open(3);
+  stack.key("alt-space");
+  stack.find(3)->fullscreen = true;
+  before = stack.commands;
+  stack.key("alt-space");
+  CHECK(stack.commands == before);
+}
+
+TEST_CASE("ssg.tile: manual floating reflows automatic single sizing but keeps stack snaps") {
+  Sim sim("stack", "", "single={max_width=700}");
+  sim.open(1);
+  sim.open(2);
+  REQUIRE(sim.frame(1) == kArea);
+  sim.key("alt-space");
+  CHECK(sim.frame(1).w == 700);
+  sim.key("alt-space");
+  CHECK(sim.frame(1) == kArea);
+  sim.focus(1);
+  sim.key("alt-h");
+  const auto snap = sim.frame(1);
+  sim.focus(2);
+  sim.key("alt-space");
+  CHECK(sim.frame(1) == snap);
+  sim.key("alt-space");
+  CHECK(sim.frame(1) == snap);
+}
+
+TEST_CASE("ssg.tile: a floated single window remembers whether its size was automatic or manual") {
+  Sim sim("stack", "", "single={max_width=700}");
+  sim.open(1);
+  SUBCASE("automatic sizing relaxes after another window opens") {
+    sim.key("alt-space");
+    sim.open(2);
+    sim.focus(1);
+    sim.key("alt-space");
+    CHECK(sim.frame(1) == kArea);
+    CHECK(sim.frame(2) == kArea);
+  }
+  SUBCASE("a manual snap remains when it is the only window") {
+    sim.key("alt-h");
+    auto snap = sim.frame(1);
+    sim.key("alt-space");
+    sim.drag(1, {140, 200, 300, 500}, 180, 220);
+    sim.key("alt-space");
+    CHECK(sim.frame(1) == snap);
+  }
+}
+
+TEST_CASE("ssg.tile: a rule or app float takes precedence over an older manual override in explain") {
+  Sim sim("bsp");
+  sim.open(1);
+  sim.key("alt-space");
+  CHECK(sim.lua.explain(1, sim.world).value().contains(R"("reason":"manual")"));
+  std::ofstream(sim.path) << R"(require("ssg.tile").setup{rules={{app="a.b",mode="float"}}})";
+  sim.load();
+  CHECK(sim.lua.explain(1, sim.world).value().contains(R"("reason":"rule")"));
+  std::ofstream(sim.path) << R"(local tile=require("ssg.tile").setup{float={"a.b"}} ssg.bind("alt-space",tile.float))";
+  sim.load();
+  CHECK(sim.lua.explain(1, sim.world).value().contains(R"("reason":"app")"));
+  int before = sim.commands;
+  sim.key("alt-space");
+  CHECK(sim.commands == before);
 }

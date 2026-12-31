@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "core/highlight.hpp"
 #include "core/model.hpp"
 
 namespace ssg::platform {
@@ -21,9 +22,23 @@ namespace ssg::platform {
 // Monotonic time, as the core expects on every event.
 Time now();
 
-// Drive AppKit's display notifications without opening a window.
-void run_loop();
+// When on_access is set, present setup until the user grants access or
+// closes it. The normal, trusted service skips setup.
+void run_loop(const std::function<void()>& on_access, bool has_menu);
+void show_setup(const std::function<void()>& granted);
 void stop_loop();
+
+// A single click-through border. Owned and updated on the main thread.
+class Highlight {
+ public:
+  Highlight();
+  ~Highlight();
+  void update(std::optional<HighlightTarget> target);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 // Runs `fn` on the main thread's queue.
 void on_main(std::function<void()> fn);
@@ -32,9 +47,8 @@ void on_main_at(Time at, std::function<void()> fn);
 
 using Post = std::function<void(Event)>;
 
-// Checks what ssg may do. With `prompt`, macOS asks for Accessibility if it
-// has not been granted.
-Capabilities probe(bool prompt);
+// Read-only. Only an explicit setup action asks for access.
+Capabilities probe();
 
 // Writes to stderr and the unified log (subsystem dev.ssg).
 void log(Log::Level level, std::string_view message);
@@ -43,12 +57,26 @@ void log(Log::Level level, std::string_view message);
 // a binding and posts them as KeyDown; every other key passes untouched.
 class HotkeyTap {
  public:
+  struct Drag {
+    WindowId window;
+    Time pressed;
+    double x;
+    double y;
+  };
+
   // With `listen_only`, keys are reported but never swallowed.
-  static std::expected<std::unique_ptr<HotkeyTap>, std::string> start(bool listen_only, Post post);
+  // Callbacks are asynchronous and must never wait on the main thread.
+  static std::expected<std::unique_ptr<HotkeyTap>, std::string> start(bool listen_only, Post post,
+                                                                      std::function<void()> lost,
+                                                                      std::function<void()> motion);
   ~HotkeyTap();
+  bool live() const;
 
   // The chords to act on. Safe from any thread.
   void set_chords(std::vector<Chord> chords);
+  // Only the start of a real drag is signalled until a preview is available.
+  // Multiple samples coalesce while one is waiting on the main thread.
+  std::optional<Drag> drag(bool track);
 
   struct Impl;
 
@@ -56,6 +84,10 @@ class HotkeyTap {
   explicit HotkeyTap(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
+
+// Some apps defer their AX move notification until the mouse is released.
+// Check only the pressed window's public bounds, never its contents.
+std::optional<Rect> drag_bounds(WindowId id, Pid owner);
 
 // Running apps, activation and launching, through NSWorkspace.
 class Workspace {
@@ -93,9 +125,20 @@ dispatch_queue_attr_t serial_queue();
 
 class Windows {
  public:
-  static std::unique_ptr<Windows> start(Post post);
+  // Main-thread callbacks. transitioning runs once when the layout gate
+  // closes, after start returns. settled updates the screen snapshot in
+  // the same main-queue turn as reopening the gate.
+  static std::unique_ptr<Windows> start(Post post, std::function<void()> transitioning,
+                                        std::function<void(ScreensChanged)> settled);
   // Waits briefly for each app's queue; a hung app is left behind.
   ~Windows();
+
+  // Capture before dispatching asynchronous layout work. Discard it if
+  // the number is odd (paused or changing Desktops) or changed meanwhile.
+  std::uint64_t layout_epoch() const;
+  // An ongoing transition remains visible even while SSG is paused.
+  bool transitioning() const;
+  void set_paused(bool paused);
 
   // Starts or stops following an app's windows. Watching twice is harmless.
   void watch(Pid pid);
@@ -106,10 +149,12 @@ class Windows {
   // Accessibility write; a call a later one for the window replaced answers
   // "replaced" without running. A call still queued when its app quits is
   // never answered: the reducer's deadline and AppTerminated cover it.
-  void set_frame(Pid pid, WindowId id, Rect target, std::uint64_t seq);
+  void set_frame(Pid pid, WindowId id, Rect target, std::uint64_t seq, std::uint64_t generation);
   // Raises a window within its app, makes it the app's main window and posts
   // a WindowRaised, with the same exception as set_frame.
-  void raise(Pid pid, WindowId id, std::uint64_t seq);
+  void raise(Pid pid, WindowId id, std::uint64_t seq, std::uint64_t generation);
+  void cancel_raise();
+  void verify_focus(Pid pid, std::uint64_t seq);
 
   struct Impl;
 

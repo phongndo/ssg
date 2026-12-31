@@ -3,6 +3,37 @@
 What changed in each release, for people who use ssg. The release workflow
 publishes a version's section as its release notes.
 
+## 0.2.0
+
+SSG now has a menu bar icon. Open it to see the current display and layout,
+pause window management, or find out why a window is floating. Your
+existing Lua config stays in place.
+
+- **Set up Accessibility.** SSG shows which app to allow and closes setup
+  when access is granted. If macOS disconnects the keyboard listener, SSG
+  retries automatically.
+- **Control layouts from the menu.** Choose Stack, Split or the experimental
+  Scroll layout, undo or redo an edit, and inspect the focused window.
+  Use `ssg service start --no-menu` for keyboard and CLI control alone.
+- **See where a window will land.** Drag a tile over another in Split or
+  Scroll to preview a swap. Turn on **Focus Outline** in the menu, or add
+  `ssg.highlight(true)` to your config for a persistent white outline.
+- **Keep related windows together.** Group windows in a split, set rules
+  for individual apps and dialogs, and choose layouts per display. SSG
+  respects minimum window sizes and waits for Desktop changes to settle.
+- **Pause without quitting.** `ssg pause` releases shortcuts and leaves
+  windows in place. `ssg resume` accounts for windows opened and closed
+  while paused.
+- **Automate window changes.** Use `ssg explain focused`, filter windows,
+  subscribe to changes, wait for focus and preview an arrangement before
+  applying it. `ssg mcp` exposes these tools to MCP clients.
+- **Recover usable space.** On macOS 27, SSG can restore tiled windows
+  when a hidden Dock leaves space reserved after Mission Control.
+
+If you previously ran a standalone development binary, macOS may ask
+you to approve the signed SSG app once. The regular release keeps the
+same bundle identifier and signing certificate as 0.1.1.
+
 ## 0.1.1
 
 ssg spends less time processing window changes, running Lua shortcuts and

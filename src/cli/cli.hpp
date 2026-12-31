@@ -4,6 +4,7 @@
 // daemon.
 
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <glaze/glaze.hpp>
 #include <span>
@@ -25,10 +26,12 @@ inline constexpr int kNotRunning = 3;
 std::string json_string(std::string_view text);
 
 // Connects to the daemon, or prints why not and returns kNotRunning.
-std::expected<ipc::Client, int> connect();
+std::expected<ipc::Client, int> connect(const std::string& socket = ipc::default_socket_path(),
+                                        std::FILE* json_output = nullptr);
 
 // Sends one request and reads its reply, or prints why not and returns kFailed.
-std::expected<proto::ClientReply, int> call(ipc::Client& client, std::string_view method, std::string_view params);
+std::expected<proto::ClientReply, int> call(ipc::Client& client, std::string_view method, std::string_view params,
+                                            std::FILE* json_output = nullptr);
 
 // A member of a JSON object, or 0 or "" when it is missing.
 double number(const glz::generic& v, std::string_view key);

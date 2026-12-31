@@ -1,7 +1,7 @@
 // The ssg command line: the daemon and its client in one binary.
 //
 //   ssg service start|stop|restart|status|log
-//   ssg daemon [--config PATH] [--no-prompt] [--listen-only] [--record FILE]
+//   ssg daemon [--config PATH] [--no-prompt] [--no-menu] [--listen-only] [--record FILE]
 //   ssg <method> [VALUE] [key=value ...] [--json]
 //   ssg call <method> [JSON]
 //   ssg bench <app> <app> [-n N] [--command 'CMD {}']
@@ -10,6 +10,7 @@
 
 #include "cli/cli.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -22,6 +23,7 @@
 #include <ranges>
 #include <vector>
 
+#include "cli/automation.hpp"
 #include "config/config.hpp"
 #include "daemon/daemon.hpp"
 #include "ssg/ssg.hpp"
@@ -34,26 +36,24 @@ std::string json_string(std::string_view text) {
   return out;
 }
 
-std::expected<ipc::Client, int> connect() {
-  auto client = ipc::Client::connect(ipc::default_socket_path());
+std::expected<ipc::Client, int> connect(const std::string& socket, std::FILE* json_output) {
+  auto client = ipc::Client::connect(socket);
   if (!client) {
-    std::println(stderr, "ssg: {}", client.error());
-    return std::unexpected(kNotRunning);
+    return std::unexpected(report_error(json_output, {client.error(), "not_running", kNotRunning}));
   }
   return std::move(*client);
 }
 
-std::expected<proto::ClientReply, int> call(ipc::Client& client, std::string_view method, std::string_view params) {
+std::expected<proto::ClientReply, int> call(ipc::Client& client, std::string_view method, std::string_view params,
+                                            std::FILE* json_output) {
   static std::uint64_t next_id = 1;
   auto line = client.call(proto::request_line(next_id++, method, params));
   if (!line) {
-    std::println(stderr, "ssg: {}", line.error());
-    return std::unexpected(kFailed);
+    return std::unexpected(report_error(json_output, {line.error(), "transport"}));
   }
   auto reply = proto::parse_reply(*line);
   if (!reply) {
-    std::println(stderr, "ssg: unreadable reply: {}", reply.error());
-    return std::unexpected(kFailed);
+    return std::unexpected(report_error(json_output, {"unreadable reply: " + reply.error(), "transport"}));
   }
   return *reply;
 }
@@ -65,9 +65,17 @@ void usage(std::FILE* out) {
   std::println(out, "Usage:");
   std::println(out, "  ssg service start                 run ssg now and at login; takes the options of ssg daemon");
   std::println(out, "  ssg service stop|restart|status|log");
-  std::println(out, "  ssg daemon [--config PATH] [--no-prompt] [--listen-only] [--record FILE]");
+  std::println(out, "  ssg daemon [--config PATH] [--no-prompt] [--no-menu] [--listen-only] [--record FILE]");
   std::println(out, "  ssg <method> [VALUE] [key=value ...] [--json]");
   std::println(out, "  ssg call <method> [JSON-PARAMS]");
+  std::println(out, "  ssg apply [--plan] FILE [--json]   use - to read a JSON arrangement from stdin");
+  std::println(out, "  ssg subscribe [all|windows|focus|screens|apps] [--reconnect] [--json]");
+  std::println(out, "  ssg windows [id=N] [pid=N] [app=BUNDLE] [space=N] [focused=true|false] [--json]");
+  std::println(out, "  ssg capabilities [--json]");
+  std::println(out, "  ssg pause|resume|toggle [--json]");
+  std::println(out, "  ssg explain focused|ID [--json]");
+  std::println(out, "  ssg wait focus|window|absent ID [generation=N] [timeout_ms=N] [--json]");
+  std::println(out, "  ssg mcp                          serve Model Context Protocol on stdio");
   std::println(out, "  ssg bench <bundle-id> <bundle-id> [-n N] [--command 'CMD {{}}']");
   std::println(out, "  ssg replay <file> [--trace]       replay a recording, checking ssg's invariants");
   std::println(out, "  ssg check [PATH]                  load a config as the daemon would, without one running\n");
@@ -90,6 +98,10 @@ bool listed(std::string_view list, std::string_view name) {
 std::expected<std::string, std::string> json_value(const proto::MethodInfo& info, std::string_view key,
                                                    std::string_view value) {
   if (listed(info.numbers, key)) {
+    // Keep integer generations exact even when outside double's integer range.
+    std::uint64_t integer = 0;
+    auto parsed = std::from_chars(value.data(), value.data() + value.size(), integer);
+    if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) return std::to_string(integer);
     // std::from_chars for doubles needs macOS 26; strtod, checked to use the
     // whole value, does the same here.
     std::string text(value);
@@ -109,22 +121,27 @@ std::expected<std::string, std::string> json_value(const proto::MethodInfo& info
   return json_string(value);
 }
 
-int run_method(std::string_view method, std::span<char*> args) {
+}  // namespace
+
+int run_method(std::string_view method, std::span<char*> args, const std::string& socket, std::FILE* output) {
+  auto* json_output = std::ranges::contains(args, std::string_view("--json")) ? output : nullptr;
+  auto invalid = [&](std::string message) {
+    return report_error(json_output, {std::move(message), "invalid_params", kUsage, proto::kInvalidParams});
+  };
   const proto::MethodInfo* info = nullptr;
   for (const auto& m : proto::methods()) {
     if (m.name == method) info = &m;
   }
   if (!info) {
-    std::println(stderr, "ssg: no method '{}'; `ssg help` lists them", method);
-    return kUsage;
+    return report_error(json_output, {std::format("no method '{}', see 'ssg help'", method), "method_not_found", kUsage,
+                                      proto::kMethodNotFound});
   }
 
-  bool as_json = false;
   std::vector<std::string> members;
   auto add = [&](std::string_view key, std::string_view value) {
     auto json = json_value(*info, key, value);
     if (!json) {
-      std::println(stderr, "ssg: {}: {}", method, json.error());
+      invalid(std::format("{}: {}", method, json.error()));
       return false;
     }
     members.push_back(std::format("{}:{}", json_string(key), *json));
@@ -132,39 +149,41 @@ int run_method(std::string_view method, std::span<char*> args) {
   };
   for (std::string_view arg : args) {
     if (arg == "--json") {
-      as_json = true;
+      continue;
+    } else if (method == "explain" && arg == "focused") {
+      if (!add("focused", "true")) return kUsage;
     } else if (auto eq = arg.find('='); eq != std::string_view::npos && !arg.starts_with('-')) {
       if (!add(arg.substr(0, eq), arg.substr(eq + 1))) return kUsage;
     } else if (!info->positional.empty() && !arg.starts_with('-')) {
       if (!add(info->positional, arg)) return kUsage;
     } else {
-      std::println(stderr, "ssg: {} does not take '{}'", method, arg);
-      return kUsage;
+      return invalid(std::format("{} does not take '{}'", method, arg));
     }
   }
   std::string params = "{";
   for (std::size_t i = 0; i < members.size(); ++i) params += (i ? "," : "") + members[i];
   params += "}";
 
-  auto client = connect();
+  if (method == "explain" && (members.size() != 1 || !proto::parse_params(method, params))) {
+    return invalid("usage: ssg explain focused|ID [--json]");
+  }
+  if ((method == "pause" || method == "resume" || method == "toggle") && !members.empty()) {
+    return invalid(std::format("usage: ssg {} [--json]", method));
+  }
+
+  auto client = connect(socket, json_output);
   if (!client) return client.error();
-  auto reply = call(*client, method, params);
+  auto reply = call(*client, method, params, json_output);
   if (!reply) return reply.error();
   if (!reply->ok) {
-    if (as_json) {
-      std::println("{}", proto::error_line("null", reply->code, reply->message, reply->data_code));
-    } else {
-      std::println(stderr, "ssg: {}", reply->message);
-    }
-    return kFailed;
+    return report_error(json_output, {reply->message, reply->data_code, kFailed, reply->code});
   }
-  if (as_json) {
-    std::println("{}", reply->result);
-  } else {
-    print_result(method, reply->result);
-  }
+  if (json_output) return write_line(json_output, reply->result) ? kOk : kFailed;
+  print_result(method, reply->result);
   return kOk;
 }
+
+namespace {
 
 int run_call(std::span<char*> args) {
   if (args.empty() || args.size() > 2) {
@@ -214,6 +233,8 @@ std::expected<DaemonOptions, int> daemon_options(std::string_view command, std::
       options.config_path = args[++i];
     } else if (arg == "--no-prompt") {
       options.prompt = false;
+    } else if (arg == "--no-menu") {
+      options.menu = false;
     } else if (arg == "--listen-only") {
       options.listen_only = true;
     } else if (arg == "--record" && i + 1 < args.size()) {
@@ -251,8 +272,12 @@ int ssg::run(int argc, char** argv) {
     return options ? run_daemon(*options) : options.error();
   }
   if (command == "call") return run_call(rest);
+  if (command == "subscribe") return run_subscribe(rest, ipc::default_socket_path(), stdout);
+  if (command == "mcp") return run_mcp(rest);
+  if (command == "apply" || command == "windows" || command == "wait" || command == "capabilities")
+    return run_automation(command, rest);
   if (command == "bench") return run_bench(rest);
   if (command == "replay") return run_replay(rest);
   if (command == "check") return run_check(rest);
-  return run_method(command, rest);
+  return run_method(command, rest, ipc::default_socket_path(), stdout);
 }

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -20,6 +21,42 @@ std::string temp_socket() {
   return (std::filesystem::temp_directory_path() / std::format("ssg-ipc-test-{}.sock", getpid())).string();
 }
 }  // namespace
+
+TEST_CASE("IPC evicts the largest stalled reader to make room for a healthy client") {
+  auto path = temp_socket();
+  std::vector<std::promise<std::uint64_t>> waiting(10);
+  std::size_t next = 0;
+  auto server =
+      ipc::Server::start(path, [&](std::uint64_t id, const proto::Request&) { waiting.at(next++).set_value(id); });
+  REQUIRE(server);
+  std::vector<ipc::Client> held;
+  std::vector<std::weak_ptr<const void>> lifetime;
+  for (auto& request : waiting) {
+    auto client = ipc::Client::connect(path);
+    REQUIRE(client);
+    REQUIRE(client->send(proto::request_line(1, "ping", "{}")));
+    auto received = request.get_future();
+    REQUIRE(received.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    auto id = received.get();
+    lifetime.push_back((*server)->lifetime(id));
+    // The first nine fit together under the cap. The tenth client's
+    // first reply needs more space, but it can drain as soon as we send.
+    if (held.size() < 9) {
+      (*server)->send(id, std::string((held.size() == 8 ? 4000 : 3584) << 10, 'a'));
+      REQUIRE_FALSE(lifetime.back().expired());
+    } else {
+      const std::string large(3 << 20, 'b');
+      for (int i = 0; i < 3; ++i) {
+        (*server)->send(id, large);
+        auto reply = client->receive(std::chrono::seconds(3));
+        REQUIRE_MESSAGE(reply, reply.error());
+        CHECK(*reply == large);
+      }
+    }
+    held.push_back(std::move(*client));
+  }
+  for (std::size_t i = 0; i < lifetime.size(); ++i) CHECK(lifetime[i].expired() == (i == 8));
+}
 
 TEST_CASE("the server answers requests, including bad ones, and refuses a second daemon") {
   std::string path = temp_socket();
@@ -109,6 +146,37 @@ TEST_CASE("connections past the limit are turned away and the server keeps answe
     if (!served) std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   CHECK(served);
+}
+
+TEST_CASE("fragmented requests and replies preserve pipelined lines across a timeout and client move") {
+  using namespace std::chrono_literals;
+  const auto path = temp_socket();
+  std::promise<std::pair<std::uint64_t, proto::Request>> received;
+  auto server = ipc::Server::start(
+      path, [&](std::uint64_t id, proto::Request request) { received.set_value({id, std::move(request)}); });
+  REQUIRE(server);
+  auto client = ipc::Client::connect(path);
+  REQUIRE(client);
+  const std::string value(kMaxStoreValue, 'x');
+  REQUIRE(client->send(proto::request_line(1, "store.set", proto::params_json(StoreSet{"data", value}))));
+  auto request = received.get_future();
+  REQUIRE(request.wait_for(2s) == std::future_status::ready);
+  auto [id, parsed] = request.get();
+  REQUIRE(std::get<StoreSet>(parsed.command).value == value);
+
+  // One nonblocking read cannot fit this reply. The next call must resume
+  // at the partial line and keep all following lines in the right order.
+  (*server)->send(id, value + "\nfirst\nsecond\n" + value + "\nlast");
+  auto partial = client->receive(0ms);
+  REQUIRE_FALSE(partial);
+  CHECK(partial.error() == ipc::Client::kTimeout);
+  auto moved = std::move(*client);
+  CHECK(moved.receive(2s) == value);
+  CHECK(moved.receive(2s) == "first");
+  CHECK(moved.receive(2s) == "second");
+  *client = std::move(moved);
+  CHECK(client->receive(2s) == value);
+  CHECK(client->receive(2s) == "last");
 }
 
 TEST_CASE("client receive enforces a single total deadline across partial reads") {

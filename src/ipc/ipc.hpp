@@ -36,6 +36,10 @@ class Server {
   // has gone, or has stopped reading, is dropped.
   void send(std::uint64_t client, std::string line);
 
+  // Expires on disconnect. Subscribers can retire their state without
+  // locking the socket server on each dispatch, even on quiet channels.
+  std::weak_ptr<const void> lifetime(std::uint64_t client);
+
   struct Impl;
 
  private:
@@ -46,11 +50,16 @@ class Server {
 // A connection to the daemon that sends requests one at a time.
 class Client {
  public:
+  static constexpr std::string_view kTimeout = "no reply from ssg in time";
   static std::expected<Client, std::string> connect(const std::string& path);
 
   Client(Client&& other) noexcept;
   Client& operator=(Client&& other) noexcept;
   ~Client();
+
+  // Wake a pending call on shutdown. Safe from another thread while this
+  // connection remains alive and is not moved.
+  void interrupt() const noexcept;
 
   // Sends a request line and waits for the reply line.
   std::expected<std::string, std::string> call(std::string_view line,
@@ -66,6 +75,7 @@ class Client {
   int fd_ = -1;
   std::string buffer_;
   std::size_t read_pos_ = 0;
+  std::size_t scan_pos_ = 0;  // already checked [read_pos_, scan_pos_) for newlines
   std::chrono::milliseconds rcv_timeout_{-1};
 };
 

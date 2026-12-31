@@ -1,6 +1,7 @@
 #include "core/reduce.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -9,6 +10,8 @@
 #include <ranges>
 #include <type_traits>
 #include <utility>
+
+#include "core/plan.hpp"
 
 namespace ssg {
 
@@ -25,7 +28,9 @@ std::span<const std::string_view> event_names() {
 }
 
 bool keyable(const Command& command) {
-  return !std::holds_alternative<WaitFront>(command) && !std::holds_alternative<QueryState>(command);
+  return !std::holds_alternative<WaitFront>(command) && !std::holds_alternative<QueryState>(command) &&
+         !std::holds_alternative<Subscribe>(command) && !std::holds_alternative<Sync>(command) &&
+         !std::holds_alternative<Explain>(command);
 }
 
 namespace {
@@ -112,6 +117,9 @@ std::optional<std::string> violation_general(const State& s) {
   for (const auto& [id, pending] : s.framing) {
     if (!find_win(id)) return std::format("a frame request waits on window {}, which is gone", id);
   }
+  for (const auto& entry : s.frame_evidence) {
+    if (!find_win(entry.first)) return std::format("frame evidence for window {}, which is gone", entry.first);
+  }
   if (s.store.size() > kMaxStoreKeys) return std::format("{} store keys, more than {}", s.store.size(), kMaxStoreKeys);
   for (WindowId id : s.dragged) {
     if (!find_win(id)) return std::format("window {} is being dragged but is gone", id);
@@ -132,39 +140,64 @@ std::optional<std::string> violation_general(const State& s) {
 }  // namespace
 
 InvariantChecker::App& InvariantChecker::app(Pid pid) {
+  App* table = apps_.data();
   std::size_t i = (static_cast<std::uint32_t>(pid) * 2654435761u) >> app_shift_;
-  while (apps_[i].pid != 0 && apps_[i].pid != pid) i = (i + 1) & ((std::size_t{1} << (32 - app_shift_)) - 1);
-  return apps_[i];
+  while (table[i].pid != 0 && table[i].pid != pid) i = (i + 1) & (apps_.size() - 1);
+  return table[i];
 }
 
 InvariantChecker::Owner& InvariantChecker::window(WindowId id) {
+  Owner* table = windows_.data();
   std::size_t i = (id * 2654435761u) >> win_shift_;
-  while (windows_[i].id != 0 && windows_[i].id != id) i = (i + 1) & ((std::size_t{1} << (32 - win_shift_)) - 1);
-  return windows_[i];
+  while (table[i].id != 0 && table[i].id != id) i = (i + 1) & (windows_.size() - 1);
+  return table[i];
 }
 
-bool InvariantChecker::matches(const State& s) const {
-  if (!valid_ || app_count_ != s.apps.size() || window_count_ != s.windows.size() || !s.elsewhere.empty() ||
-      window_count_ != s.homes.size())
+bool InvariantChecker::matches(const State& s) {
+  if (!valid_ || pids_.size() != s.apps.size() || owners_.size() != s.windows.size() ||
+      elsewhere_.size() != s.elsewhere.size() || homes_.size() != s.homes.size())
     return false;
-  for (std::size_t i = 0; i < app_count_; ++i) {
-    if (s.apps[i].pid != pids_[i]) return false;
+
+  // Activating an app rotates the recency list. An exact permutation of
+  // the same unique pids leaves the window and home indexes valid.
+  if (!std::ranges::equal(s.apps, pids_, {}, &RunningApp::pid)) {
+    if (++app_epoch_ == 0) return false;
+    for (const auto& a : s.apps) {
+      auto& entry = app(a.pid);
+      if (!a.pid || entry.pid != a.pid || entry.tag == app_epoch_) return false;
+      entry.tag = app_epoch_;
+    }
+    for (std::size_t i = 0; i < pids_.size(); ++i) pids_[i] = s.apps[i].pid;
   }
-  for (std::size_t i = 0; i < window_count_; ++i) {
+
+  // OR the differing bits of every field. This allows vectorization and
+  // still detects every change, including duplicate or reordered ids.
+  std::uint32_t diff = 0;
+  const auto* homes = s.homes.data();
+  for (std::size_t i = 0; i < owners_.size(); ++i) {
     const auto& w = s.windows[i];
-    if (w.pid != owners_[i].pid || w.id != owners_[i].id || s.homes.data()[i].first != homes_[i]) return false;
+    diff |= (w.id ^ owners_[i].id) | static_cast<std::uint32_t>(w.pid ^ owners_[i].pid);
+    diff |= homes[i].first ^ homes_[i];
   }
-  return true;
+  for (std::size_t i = 0; i < elsewhere_.size(); ++i) {
+    const auto& [id, w] = s.elsewhere.data()[i];
+    const auto j = owners_.size() + i;
+    diff |= (id ^ elsewhere_[i].id) | (w.id ^ id) | static_cast<std::uint32_t>(w.pid ^ elsewhere_[i].pid);
+    diff |= homes[j].first ^ homes_[j];
+  }
+  return diff == 0;
 }
 
 bool InvariantChecker::index(const State& s) {
   valid_ = false;
-  if (s.apps.size() > kApps || s.windows.size() > kWindows || s.homes.size() != s.windows.size() + s.elsewhere.size())
-    return false;
+  focused_.clear();
+  if (s.homes.size() != s.windows.size() + s.elsewhere.size()) return false;
+
   // At most half full so every search can find an empty slot.
-  auto app_slots = 2 * std::bit_ceil(s.apps.size());
-  app_shift_ = 32u - std::countr_zero(app_slots);
-  std::fill_n(apps_.begin(), app_slots, App{});
+  const std::size_t app_slots = 2 * std::bit_ceil(s.apps.size());
+  app_shift_ = 32u - static_cast<unsigned>(std::countr_zero(app_slots));
+  apps_.assign(app_slots, App{});
+  pids_.resize(s.apps.size());
   for (std::size_t i = 0; i < s.apps.size(); ++i) {
     Pid pid = s.apps[i].pid;
     auto& entry = app(pid);
@@ -172,17 +205,19 @@ bool InvariantChecker::index(const State& s) {
     entry.pid = pid;
     pids_[i] = pid;
   }
+  app_epoch_ = 1;
 
-  auto win_slots = 2 * std::bit_ceil(s.windows.size());
-  win_shift_ = 32u - std::countr_zero(win_slots);
-  std::fill_n(windows_.begin(), win_slots, Owner{});
+  const std::size_t win_slots = 2 * std::bit_ceil(s.windows.size());
+  win_shift_ = 32u - static_cast<unsigned>(std::countr_zero(win_slots));
+  windows_.assign(win_slots, Owner{});
+  owners_.resize(s.windows.size());
   Pid last = 0;
   for (std::size_t i = 0; i < s.windows.size(); ++i) {
     const auto& w = s.windows[i];
     if (last != w.pid) {
       auto& a = app(w.pid);
-      if (!a.pid || a.grouped) return false;
-      a.grouped = true;
+      if (!a.pid || a.tag == 1) return false;
+      a.tag = 1;
       last = w.pid;
     }
     auto& entry = window(w.id);
@@ -190,6 +225,8 @@ bool InvariantChecker::index(const State& s) {
     owners_[i] = entry = {w.id, w.pid};
   }
 
+  homes_.resize(s.homes.size());
+  elsewhere_.resize(s.elsewhere.size());
   // Strict key order, equal counts and membership in the disjoint union
   // prove every window has exactly one home. Zero ids use the general check.
   WindowId previous = 0;
@@ -200,35 +237,50 @@ bool InvariantChecker::index(const State& s) {
       previous = id;
       homes_[i] = id;
     }
-    app_count_ = s.apps.size();
-    window_count_ = s.windows.size();
-    valid_ = true;
   } else {
-    auto away = s.elsewhere.begin();
-    for (auto& [id, home] : s.homes) {
+    const auto* away = s.elsewhere.data();
+    const std::size_t away_n = s.elsewhere.size();
+    std::size_t ei = 0;
+    for (std::size_t i = 0; i < s.homes.size(); ++i) {
+      WindowId id = s.homes.data()[i].first;
       if (id <= previous) return false;
       previous = id;
-      if (away != s.elsewhere.end() && away->first == id) {
-        if (away->second.id != id || !app(away->second.pid).pid || window(id).id) return false;
-        ++away;
+      homes_[i] = id;
+      if (ei < away_n && away[ei].first == id) {
+        const auto& w = away[ei].second;
+        if (w.id != id || !w.pid || !app(w.pid).pid || window(id).id) return false;
+        elsewhere_[ei] = {id, w.pid};
+        ++ei;
       } else if (!window(id).id) {
         return false;
       }
     }
-    if (away != s.elsewhere.end()) return false;
+    if (ei != away_n) return false;
   }
+  valid_ = true;
   return true;
 }
 
 std::optional<std::string> InvariantChecker::check(const State& s) {
+  if (!s.plans.empty()) {
+    if (auto error = plan_violation(s)) return error;
+  }
   if (!matches(s) && !index(s)) return violation_general(s);
 
   if (s.front && !s.apps.empty() && s.apps.front().pid != *s.front && app(*s.front).pid) return violation_general(s);
-  for (auto [pid, id] : s.focused) {
-    if (window(id).pid != pid || !pid) return violation_general(s);
+
+  if (s.focused != focused_) {
+    for (auto [pid, id] : s.focused) {
+      if (window(id).pid != pid || !pid) return violation_general(s);
+    }
+    focused_ = s.focused;
   }
   for (const auto& [id, pending] : s.framing) {
+    if (pending.window_hint < owners_.size() && owners_[pending.window_hint].id == id) continue;
     if (!window(id).id) return violation_general(s);
+  }
+  for (const auto& entry : s.frame_evidence) {
+    if (!window(entry.first).id) return violation_general(s);
   }
   for (WindowId id : s.dragged) {
     if (!window(id).id) return violation_general(s);
@@ -263,6 +315,7 @@ const Binding* find_binding(const State& state, Chord chord) {
 namespace {
 
 using Phase = PendingSummon::Phase;
+using FocusPhase = PendingFocus::Phase;
 
 double to_ms(Time d) {
   return std::chrono::duration<double, std::milli>(d).count();
@@ -300,7 +353,7 @@ class Reducer {
 
   void operator()(const KeyDown& e) {
     // A held key repeats; the tap swallows the repeats but they do nothing.
-    if (e.repeat) return;
+    if (e.repeat || s_.paused) return;
     const Binding* binding = find_binding(s_, e.chord);
     if (!binding) return;
     if (const auto* command = std::get_if<Command>(&binding->action)) {
@@ -352,6 +405,7 @@ class Reducer {
     std::erase_if(s_.windows, [&](const Window& w) { return w.pid == e.pid; });
     s_.elsewhere.erase_if([&](const auto& entry) { return entry.second.pid == e.pid; });
     s_.unlisted.erase(e.pid);
+    s_.contenders.erase_if([&](const auto& entry) { return entry.second == e.pid; });
     std::span<const WindowId> gone_span =
         gone_heap.empty() ? std::span<const WindowId>(gone_stack.data(), gone_n) : std::span<const WindowId>(gone_heap);
     forget_removed(gone_span, {});
@@ -377,6 +431,10 @@ class Reducer {
     }
 
     if (app) {
+      if (s_.focusing && (s_.focusing->phase == FocusPhase::Activating || s_.focusing->phase == FocusPhase::Forcing)) {
+        const Window* w = find_window(s_.focusing->id);
+        if (w && w->pid == e.pid) verify_focus(e.pid);
+      }
       auto done = [&](const PendingWait& w) {
         if (w.app != app->app.bundle_id) return false;
         reply(w.reply, Fronted{w.app, e.pid, to_ms(at_ - w.started)});
@@ -389,8 +447,14 @@ class Reducer {
   // Window events can arrive after their app quit or the window closed; those
   // are ignored.
   void operator()(const WindowsListed& e) {
-    if (!find_pid(e.pid)) return;
+    if (!s_.caps.accessibility || e.at < s_.access_since || !find_pid(e.pid)) return;
 
+    if (!s_.contenders.empty()) {
+      s_.contenders.erase_if([&](const auto& claim) {
+        return claim.second == e.pid && !std::ranges::contains(e.windows, claim.first, &Window::id) &&
+               !std::ranges::contains(e.unconfirmed, claim.first);
+      });
+    }
     // Windows of one app are grouped. Find its range once. Also account
     // for any windows it has on Desktops that aren't showing.
     auto first = std::ranges::find(s_.windows, e.pid, &Window::pid);
@@ -402,6 +466,7 @@ class Reducer {
     auto finish = [&] {
       if (focused_match) {
         s_.focused[e.pid] = *focused_match;
+        confirm_focus(e.pid, *focused_match);
       } else {
         s_.focused.erase(e.pid);
       }
@@ -411,13 +476,12 @@ class Reducer {
     // A periodic resync usually has the same windows in the same order.
     if (away_count == 0 && current.size() <= kMaxWindowsPerApp &&
         std::ranges::equal(current, e.windows, [&](const Window& old, const Window& w) {
-          return w.pid == e.pid && w.id != 0 && w.id == old.id;
+          return w.pid == e.pid && w.id != 0 && w.id == old.id && (!w.generation || w.generation == old.generation);
         })) {
       for (std::size_t i = 0; i < current.size(); ++i) {
         const auto& w = e.windows[i];
         if (e.focused == w.id) focused_match = w.id;
-        if (state_changed(current[i], w)) run_hooks(kWindowState, w.id);
-        current[i] = w;
+        observe(current[i], w);
       }
       finish();
       return;
@@ -427,6 +491,7 @@ class Reducer {
     struct Previous {
       Window window;
       bool listed = false;
+      bool elsewhere = false;
     };
     std::vector<Previous> before;
     before.reserve(current.size() + static_cast<std::size_t>(away_count));
@@ -434,34 +499,69 @@ class Reducer {
     s_.windows.erase(first, last);
     s_.elsewhere.erase_if([&](auto& entry) {
       if (entry.second.pid != e.pid) return false;
-      before.push_back({std::move(entry.second)});
+      before.push_back({std::move(entry.second), false, true});
       return true;
     });
     auto by_id = [](const Previous& p) { return p.window.id; };
     std::ranges::sort(before, {}, by_id);
 
+    // An incomplete listing reserves space for the visible windows it
+    // cannot account for. Keep the normal per-app limit during replay too.
+    std::size_t capacity = kMaxWindowsPerApp;
+    if (!e.unconfirmed.empty()) {
+      for (const auto& prior : before) {
+        const auto id = prior.window.id;
+        if (capacity && !prior.elsewhere && std::ranges::contains(e.unconfirmed, id) &&
+            !std::ranges::contains(e.windows, id, &Window::id))
+          --capacity;
+      }
+    }
     std::size_t listed_count = 0;
-    s_.windows.reserve(s_.windows.size() + std::min(e.windows.size(), kMaxWindowsPerApp));
+    s_.windows.reserve(s_.windows.size() + std::min(e.windows.size(), capacity));
     for (const auto& w : e.windows) {
-      if (listed_count == kMaxWindowsPerApp) break;
+      if (listed_count == capacity) break;
       if (w.pid != e.pid || w.id == 0) continue;
       auto old = std::ranges::lower_bound(before, w.id, {}, by_id);
       bool created = old == before.end() || old->window.id != w.id;
       if (created) {
         // Every window, even on another Desktop, has a home. An existing
         // home means another app owns this id or we just saw it twice.
-        if (!s_.homes.try_emplace(w.id, w.frame).second) continue;
+        if (!s_.homes.try_emplace(w.id, w.frame).second) {
+          const Window* owner = find_window(w.id);
+          if (!owner && s_.elsewhere.contains(w.id)) owner = &s_.elsewhere.at(w.id);
+          if (owner && owner->pid != e.pid) {
+            // A number may have been reassigned between the old owner's
+            // first and second misses. Verify the old owner now and ask
+            // the contender for a new snapshot only after release.
+            if (!s_.contenders.contains(w.id)) fx_.push_back(WatchWindows{owner->pid});
+            s_.contenders[w.id] = e.pid;
+          }
+          continue;
+        }
       } else {
         if (old->listed) continue;
         old->listed = true;
+        if (w.generation && w.generation != old->window.generation) {
+          // An id can be recycled before an ambiguous miss is confirmed.
+          // Retire all work against the old lifetime before admitting it.
+          closed(old->window);
+          forget_removed(std::span(&w.id, 1), {});
+          s_.homes.emplace(w.id, w.frame);
+          created = true;
+        }
       }
-      s_.windows.push_back(w);
       if (e.focused && w.id == *e.focused) focused_match = w.id;
       ++listed_count;
       if (created) {
+        auto& admitted = s_.windows.emplace_back(w);
+        if (!admitted.generation)
+          admitted.generation = s_.next_generation++;
+        else
+          s_.next_generation = std::max(s_.next_generation, admitted.generation + 1);
         if (!seeding) run_hooks(kWindowCreated, w.id);
-      } else if (state_changed(old->window, w)) {
-        run_hooks(kWindowState, w.id);
+      } else {
+        auto& current_window = s_.windows.emplace_back(std::move(old->window));
+        observe(current_window, w);
       }
     }
 
@@ -481,9 +581,16 @@ class Reducer {
         heap.push_back(id);
       }
     };
-    for (auto& [w, listed] : before) {
+    for (auto& [w, listed, elsewhere] : before) {
       if (listed) continue;
-      if (std::ranges::contains(e.elsewhere, w.id)) {
+      if (std::ranges::contains(e.unconfirmed, w.id)) {
+        if (elsewhere) {
+          s_.elsewhere.emplace(w.id, std::move(w));
+        } else {
+          // An ambiguous omission cannot confirm a pending focus.
+          s_.windows.push_back(std::move(w));
+        }
+      } else if (std::ranges::contains(e.elsewhere, w.id)) {
         push_id(elsewhere_buf, elsewhere_n, elsewhere_heap, w.id);
         s_.elsewhere.emplace(w.id, std::move(w));
       } else {
@@ -501,59 +608,94 @@ class Reducer {
   }
 
   void operator()(const WindowUpdated& e) {
+    if (!s_.caps.accessibility || e.at < s_.access_since) return;
     Window* w = find_window(e.window.id);
-    if (!w || w->pid != e.window.pid) return;
-    bool changed = state_changed(*w, e.window);
+    if (!w || w->pid != e.window.pid || (e.window.generation && w->generation != e.window.generation)) return;
+    // On full-screen exit a resize can precede the window's return to
+    // AXWindows. Confirm an unknown destination before the layout moves
+    // its tile out of the original Desktop and loses the split.
+    if (w->fullscreen && w->space && !e.window.fullscreen && !e.window.space) {
+      fx_.push_back(WatchWindows{w->pid});
+      return;
+    }
     bool moved_now = !(w->frame == e.window.frame);
-    *w = e.window;
-    if (changed) run_hooks(kWindowState, w->id);
+    observe(*w, e.window);
     // Title and other notifications come here too; only a new frame is a move.
     if (moved_now) moved(*w);
     reopened(e.window.pid);
   }
 
   void operator()(const WindowFocused& e) {
+    if (!s_.caps.accessibility || e.at < s_.access_since) return;
+    if (e.seq && (!s_.focusing || s_.focusing->phase != FocusPhase::Verifying || s_.focusing->seq != e.seq ||
+                  at_ < s_.focusing->verifying_since))
+      return;
+    // Some AX apps finish activation before making the raised window
+    // main. Only an explicit readback can schedule a recheck. Never
+    // enqueue multiple reads behind a blocked app or extend the deadline.
+    if (e.seq && e.id != s_.focusing->id && !s_.focusing->recheck && e.pid == s_.front) {
+      using namespace std::chrono_literals;
+      constexpr std::array delays{40ms, 120ms, 300ms, 400ms};
+      auto& p = *s_.focusing;
+      if (p.attempts < delays.size() && at_ + delays[p.attempts] < p.verifying_since + kVerifyFocusTimeout)
+        p.recheck = deadline(delays[p.attempts++]);
+    }
     if (e.id == 0) {
       s_.focused.erase(e.pid);
       return;
     }
     const Window* w = find_window(e.id);
-    if (w && w->pid == e.pid) s_.focused[e.pid] = e.id;
+    if (!w || w->pid != e.pid || (e.generation && e.generation != w->generation)) return;
+    s_.focused[e.pid] = e.id;
+    confirm_focus(e.pid, e.id);
   }
 
   void operator()(const WindowFramed& e) {
-    // A read after a set can only update that window, owned by that app.
-    // A mismatched read cannot establish a new home, even with a valid seq.
-    Window* w = e.window && e.window->id == e.id ? find_window(e.id) : nullptr;
-    bool matched = w && w->pid == e.window->pid;
-    if (matched) *w = *e.window;
     auto it = s_.framing.find(e.id);
     if (it == s_.framing.end() || it->second.seq != e.seq) return;  // replaced or already resolved
+    // A read after a set can only update that window, owned by that app.
+    // A mismatched read cannot establish a new home, even with a valid seq.
+    Window* w = nullptr;
+    if (e.window && e.window->id == e.id) {
+      const auto i = it->second.window_hint;
+      w = i < s_.windows.size() && s_.windows[i].id == e.id ? &s_.windows[i] : find_window(e.id);
+    }
+    bool matched = w && w->pid == e.window->pid && (!e.window->generation || w->generation == e.window->generation);
+    if (matched) {
+      remember_frame(e.id, it->second.target, e.window->frame, !e.error.empty());
+      observe(*w, *e.window);
+    }
     if (!e.error.empty()) {
-      end_frame(e.id, Failure{"frame_failed", std::format("window {}: {}", e.id, e.error)});
+      end_frame(it, Failure{"frame_failed", std::format("window {}: {}", e.id, e.error)});
     } else if (matched) {
       s_.homes[e.id] = w->frame;
-      end_frame(e.id, Framed{e.id, w->frame, "set", to_ms(at_ - it->second.started)});
+      end_frame(it, Framed{e.id, w->frame, "set", to_ms(at_ - it->second.started)});
     } else {
-      end_frame(e.id, Failure{"frame_failed", std::format("window {} could not be read after the set", e.id)});
+      end_frame(it, Failure{"frame_failed", std::format("window {} could not be read after the set", e.id)});
     }
   }
 
   void operator()(const WindowRaised& e) {
-    if (!s_.focusing || s_.focusing->seq != e.seq || s_.focusing->id != e.id) return;
-    PendingFocus p = *std::exchange(s_.focusing, std::nullopt);
-    const Window* w = find_window(p.id);
-    const RunningApp* app = w ? find_pid(w->pid) : nullptr;
+    if (!s_.focusing || s_.focusing->phase != FocusPhase::Raising || s_.focusing->seq != e.seq ||
+        s_.focusing->id != e.id)
+      return;
+    const Window* w = find_window(e.id);
     if (!e.error.empty()) {
-      reply(p.reply, Failure{"raise_failed", std::format("window {}: {}", p.id, e.error)});
-    } else if (!app) {
-      reply(p.reply, Failure{"window_closed", std::format("window {} closed", p.id)});
+      fail_focus("raise_failed", std::format("window {}: {}", e.id, e.error));
+    } else if (!w) {
+      fail_focus("window_closed", std::format("window {} closed", e.id));
+    } else if (s_.front == w->pid) {
+      verify_focus(w->pid);
     } else {
-      summon(app->app, p.reply, false, app->pid);  // this process, not another of the same app
+      s_.focusing->phase = FocusPhase::Activating;
+      s_.focusing->seq = deadline(kActivateTimeout);
+      fx_.push_back(Activate{w->pid});
     }
   }
 
   void operator()(const PointerChanged& e) {
+    if (s_.paused) return;
+    if (!e.down && !s_.pointer_down) return;  // tap recovered or resumed mid-drag
     s_.pointer_down = e.down;
     s_.pointer_x = e.x;
     s_.pointer_y = e.y;
@@ -575,6 +717,18 @@ class Reducer {
 
   void operator()(const ScreensChanged& e) {
     if (s_.screens == e.screens) return;
+    // Release learned bounds before screen.changed plans the new layout.
+    // Keep explicit AX size bounds.
+    if (!s_.frame_evidence.empty()) {
+      for (auto& w : s_.windows) {
+        auto it = s_.frame_evidence.find(w.id);
+        if (it == s_.frame_evidence.end()) continue;
+        if (it->second.min_w > 0) w.min_w = 0;
+        if (it->second.min_h > 0) w.min_h = 0;
+        if (it->second.min_w > 0 || it->second.min_h > 0) run_hooks(kWindowState, w.id);
+      }
+      s_.frame_evidence.clear();
+    }
     s_.screens = e.screens;
     run_hooks(kScreenChanged);
   }
@@ -630,15 +784,29 @@ class Reducer {
 
     for (auto it = s_.framing.begin(); it != s_.framing.end(); ++it) {
       if (it->second.seq != e.id) continue;
-      end_frame(it->first, Failure{"timeout", std::format("window {} did not answer within {:.0f} ms", it->first,
-                                                          to_ms(at_ - it->second.started))});
+      end_frame(it, Failure{"timeout", std::format("window {} did not answer within {:.0f} ms", it->first,
+                                                   to_ms(at_ - it->second.started))});
       break;
     }
 
+    if (s_.focusing && e.id && s_.focusing->recheck == e.id) {
+      auto& p = *s_.focusing;
+      p.recheck = 0;
+      const Window* w = find_window(p.id);
+      if (w && w->pid == s_.front && at_ < p.verifying_since + kVerifyFocusTimeout)
+        fx_.push_back(VerifyFocus{w->pid, p.seq});
+    }
     if (s_.focusing && s_.focusing->seq == e.id) {
-      PendingFocus p = *std::exchange(s_.focusing, std::nullopt);
-      reply(p.reply,
-            Failure{"timeout", std::format("window {} did not raise within {:.0f} ms", p.id, to_ms(at_ - p.started))});
+      PendingFocus& p = *s_.focusing;
+      const Window* w = find_window(p.id);
+      if (p.phase == FocusPhase::Activating && s_.caps.skylight_front && w) {
+        p.phase = FocusPhase::Forcing;
+        p.seq = deadline(kForceTimeout);
+        fx_.push_back(ForceFront{w->pid});
+      } else {
+        fail_focus("timeout",
+                   std::format("window {} did not confirm focus within {:.0f} ms", p.id, to_ms(at_ - p.started)));
+      }
     }
 
     auto expired = [&](const PendingWait& w) {
@@ -650,7 +818,30 @@ class Reducer {
     std::erase_if(s_.waits, expired);
   }
 
-  void operator()(const CapabilitiesChanged& e) { s_.caps = e.caps; }
+  void operator()(const CapabilitiesChanged& e) {
+    if (s_.caps.accessibility != e.caps.accessibility) {
+      // A fresh observer gives its windows new lifetimes. Seed the first
+      // listing silently, as at startup, even for apps opened while denied.
+      s_.unlisted.clear();
+      for (const auto& app : s_.apps) s_.unlisted.insert(app.pid);
+      if (e.caps.accessibility) {
+        s_.access_since = e.at;
+      } else {
+        // Don't retain or publish private window data after revocation.
+        // Pending requests must settle before their owners disappear.
+        cancel_drag();
+        stop_window_requests({"accessibility", "SSG lost Accessibility access"});
+        s_.windows.clear();
+        s_.elsewhere.clear();
+        s_.focused.clear();
+        s_.contenders.clear();
+        s_.homes.clear();
+        s_.frame_evidence.clear();
+      }
+    }
+    if (s_.caps.event_tap && !e.caps.event_tap) cancel_drag();
+    s_.caps = e.caps;
+  }
 
   void operator()(const AppHidden& e) {
     auto it = std::ranges::find(s_.apps, e.pid, &RunningApp::pid);
@@ -662,9 +853,46 @@ class Reducer {
   }
 
  private:
+  void cancel_drag() {
+    s_.pointer_down = false;
+    s_.dragged.clear();
+    s_.released.reset();
+  }
+
   void run(const Command& command, const std::optional<ReplyTo>& from) {
+    const auto* plan = std::get_if<Apply>(&command);
+    if (s_.paused && (std::holds_alternative<Summon>(command) || std::holds_alternative<FocusPrevious>(command) ||
+                      std::holds_alternative<WindowFocus>(command) || std::holds_alternative<WindowFrame>(command) ||
+                      (plan && !plan->dry_run))) {
+      reply(from, Failure{"paused", "SSG is paused. Run `ssg resume` to manage windows again."});
+      return;
+    }
     std::visit([&](const auto& c) { this->command(c, from); }, command);
   }
+
+  void stop_window_requests(const Failure& stopped) {
+    if (s_.focusing) fail_focus(stopped.code, stopped.message);
+    for (const auto& [id, frame] : s_.framing) {
+      if (frame.reply) reply(frame.reply, stopped);
+    }
+    s_.framing.clear();
+  }
+
+  void set_paused(bool paused, const std::optional<ReplyTo>& from) {
+    if (paused && !s_.paused) {
+      cancel_drag();
+      // Finish outstanding client requests now. In particular, a delayed
+      // focus retry or a plan's deadline must not affect windows on resume.
+      const Failure stopped{"paused", "SSG was paused"};
+      if (s_.summon) fail_summon(stopped.code, stopped.message);
+      stop_window_requests(stopped);
+    }
+    s_.paused = paused;
+    reply(from, PauseStatus{paused});
+  }
+  void command(const Pause&, const std::optional<ReplyTo>& from) { set_paused(true, from); }
+  void command(const Resume&, const std::optional<ReplyTo>& from) { set_paused(false, from); }
+  void command(const Toggle&, const std::optional<ReplyTo>& from) { set_paused(!s_.paused, from); }
 
   void command(const Summon& c, const std::optional<ReplyTo>& from) { summon(AppRef{c.app, c.path}, from, c.launch); }
 
@@ -684,13 +912,16 @@ class Reducer {
       reply(from, Failure{"no_window", std::format("no window {}; `ssg state` lists them", c.id)});
       return;
     }
-    // Raise first and summon once the raise has landed, so the reply means
-    // the window is in front, and a failed raise is reported.
+    if (c.generation && c.generation != w->generation) {
+      reply(from, Failure{"stale_window", std::format("window {} has been replaced", c.id)});
+      return;
+    }
+    if (s_.summon) fail_summon("superseded", "a later window.focus replaced this summon");
     if (s_.focusing) {
       reply(s_.focusing->reply, Failure{"superseded", "a later window.focus replaced this one"});
     }
     std::uint64_t seq = deadline(kRaiseTimeout);
-    fx_.push_back(RaiseWindow{w->pid, w->id, seq});
+    fx_.push_back(RaiseWindow{w->pid, w->id, seq, w->generation});
     s_.focusing = PendingFocus{w->id, from, seq, at_};
   }
 
@@ -698,6 +929,10 @@ class Reducer {
     Window* w = find_window(c.id);
     if (!w) {
       reply(from, Failure{"no_window", std::format("no window {}; `ssg state` lists them", c.id)});
+      return;
+    }
+    if (c.generation && c.generation != w->generation) {
+      reply(from, Failure{"stale_window", std::format("window {} has been replaced", c.id)});
       return;
     }
     if (w->minimized || w->fullscreen) {
@@ -721,10 +956,54 @@ class Reducer {
       s_.homes[c.id] = target;
       reply(from, Framed{c.id, target, "none", 0});
       return;
+    } else if (auto it = s_.frame_evidence.find(c.id); it != s_.frame_evidence.end()) {
+      auto& evidence = it->second;
+      if (evidence.matches(target, w->frame, at_)) {
+        if (evidence.refused) {
+          reply(from, Failure{"frame_failed", std::format("window {} refused this frame twice", c.id)});
+        } else {
+          s_.homes[c.id] = w->frame;
+          reply(from, Framed{c.id, w->frame, "cached", 0});
+        }
+        return;
+      }
     }
     std::uint64_t seq = deadline(kFrameTimeout);
-    fx_.push_back(MoveWindow{w->pid, w->id, target, seq});
-    s_.framing[c.id] = PendingFrame{target, from, seq, at_};
+    fx_.push_back(MoveWindow{w->pid, w->id, target, seq, w->generation});
+    s_.framing[c.id] = PendingFrame{target, from, seq, at_, static_cast<std::size_t>(w - s_.windows.data())};
+  }
+
+  void command(const Apply& c, const std::optional<ReplyTo>& from) {
+    auto plan = prepare_plan(s_, c, at_);
+    if (!plan) return reply(from, std::move(plan.error()));
+    if (c.dry_run) return reply(from, std::move(*plan));
+    // No other reducer event can interleave the accepted commands. Their
+    // independent AX readbacks are collected by reply(), including timeouts.
+    std::uint64_t id = 0;
+    if (from) {
+      if (s_.plans.size() >= kMaxPendingPlans) return reply(from, Failure{"busy", "too many pending plans"});
+      id = s_.next_plan++;
+      const auto count = plan->changes.size();
+      s_.plans.emplace(id, PendingPlan{*from, std::move(*plan), count});
+    }
+    fx_.reserve(fx_.size() + 2 * c.frames.size() + (c.focus ? 2u : 0u));
+    s_.framing.reserve(s_.framing.size() + c.frames.size());
+    std::size_t row = 0;
+    auto destination = [&]() -> std::optional<ReplyTo> {
+      if (!from) return std::nullopt;
+      return ReplyTo{0, {}, id, row++};
+    };
+    for (const auto& frame : c.frames) command(frame, destination());
+    if (c.focus) command(*c.focus, destination());
+  }
+
+  void command(const Sync&, const std::optional<ReplyTo>& from) { command(QueryState{}, from); }
+  // Live connections and the Lua runtime are owned by the daemon.
+  void command(const Subscribe&, const std::optional<ReplyTo>& from) {
+    reply(from, Failure{"unavailable", "subscriptions need a live connection"});
+  }
+  void command(const Explain&, const std::optional<ReplyTo>& from) {
+    reply(from, Failure{"unavailable", "explain needs a running daemon"});
   }
 
   void command(const WaitFront& c, const std::optional<ReplyTo>& from) {
@@ -757,7 +1036,7 @@ class Reducer {
   }
 
   void command(const Doctor&, const std::optional<ReplyTo>& from) {
-    reply(from, DoctorReport{s_.caps, s_.config, findings()});
+    reply(from, DoctorReport{s_.caps, s_.config, findings(), s_.paused});
   }
 
   void command(const StoreSet& c, const std::optional<ReplyTo>& from) {
@@ -767,7 +1046,7 @@ class Reducer {
       reply(from, Failure{"store_full", std::format("the store holds {} keys already", kMaxStoreKeys)});
       return;
     } else {
-      s_.store[c.key] = c.value;
+      s_.store.set(c.key, c.value);
     }
     reply(from, Stored{c.key});
   }
@@ -778,13 +1057,10 @@ class Reducer {
               std::optional<Pid> pid = std::nullopt) {
     // The latest intent wins: a window.focus still raising would otherwise
     // take focus back from this app when its raise lands.
-    if (s_.focusing) {
-      reply(s_.focusing->reply, Failure{"superseded", "a later summon replaced this window.focus"});
-      s_.focusing.reset();
-    }
+    bool superseding = s_.focusing.has_value() || s_.summon.has_value();
+    if (s_.focusing) fail_focus("superseded", "a later summon replaced this window.focus");
     // The latest summon wins: a key pressed twice quickly ends on the second app.
-    bool superseding = s_.summon.has_value();
-    if (superseding) {
+    if (s_.summon) {
       reply(s_.summon->reply, Failure{"superseded", "a later summon replaced this one"});
       s_.summon.reset();
     }
@@ -828,15 +1104,18 @@ class Reducer {
     s_.summon = PendingSummon{from, target, 0, Phase::Launching, deadline(kLaunchTimeout), at_};
   }
 
-  // Answers and forgets the frame request for window `id`, if any.
-  void end_frame(WindowId id, Response response) {
-    auto it = s_.framing.find(id);
-    if (it == s_.framing.end()) return;
+  void end_frame(decltype(State::framing)::iterator it, Response response) {
     reply(it->second.reply, std::move(response));
     s_.framing.erase(it);
   }
 
+  void end_frame(WindowId id, Response response) {
+    auto it = s_.framing.find(id);
+    if (it != s_.framing.end()) end_frame(it, std::move(response));
+  }
+
   void run_hooks(std::string_view event, std::optional<WindowId> id = std::nullopt) {
+    if (s_.paused) return;
     for (const auto& hook : s_.hooks) {
       if (hook.event == event) fx_.push_back(CallLua{hook.function, id});
     }
@@ -864,6 +1143,7 @@ class Reducer {
   // Runs the window.closed hooks; call it while the window's home and app
   // are still known.
   void closed(const Window& w) {
+    if (s_.paused) return;
     if (!std::ranges::any_of(s_.hooks, [](const Hook& h) { return h.event == kWindowClosed; })) return;
     Gone gone{w, std::nullopt, std::nullopt};
     if (auto home = s_.homes.find(w.id); home != s_.homes.end()) gone.home = home->second;
@@ -873,9 +1153,70 @@ class Reducer {
     }
   }
 
-  // Whether a window changed in a way a layout cares about, other than moving.
-  static bool state_changed(const Window& a, const Window& b) {
-    return a.minimized != b.minimized || a.fullscreen != b.fullscreen || a.space != b.space;
+  // One transient failure, an out-of-date read or a small terminal grid
+  // adjustment is not evidence of a minimum. Require two matching completed
+  // writes that preserve an edge on each axis, with no shrink on either
+  // axis. macOS may move the origin to hold the right or bottom edge.
+  void remember_frame(WindowId id, const Rect& target, const Rect& observed, bool refused) {
+    if (!refused && observed == target) {
+      if (auto it = s_.frame_evidence.find(id); it != s_.frame_evidence.end()) {
+        if (it->second.min_w == 0 && it->second.min_h == 0)
+          s_.frame_evidence.erase(it);
+        else {
+          it->second.repeated = false;
+          it->second.target.reset();
+        }
+      }
+      return;
+    }
+    auto& last = s_.frame_evidence[id];
+    bool repeat = last.target == target && last.observed == observed && last.refused == refused && at_ >= last.at &&
+                  at_ - last.at < kFrameEvidenceTTL;
+    last = {target, observed, refused, repeat, at_, last.min_w, last.min_h};
+    if (!repeat || refused || s_.pointer_down || observed.w < target.w || observed.h < target.h) return;
+    if (observed.x != target.x && observed.x + observed.w != target.x + target.w) return;
+    if (observed.y != target.y && observed.y + observed.h != target.y + target.h) return;
+    if (observed.w > target.w + 16) last.min_w = observed.w;
+    if (observed.h > target.h + 16) last.min_h = observed.h;
+  }
+
+  void observe(Window& old, const Window& reported) {
+    double min_w = reported.min_w;
+    double min_h = reported.min_h;
+    if (!s_.frame_evidence.empty()) {
+      auto it = s_.frame_evidence.find(old.id);
+      if (it != s_.frame_evidence.end()) {
+        auto& evidence = it->second;
+        if (old.space != reported.space || old.fullscreen != reported.fullscreen ||
+            old.minimized != reported.minimized || old.subrole != reported.subrole || old.max_w != reported.max_w ||
+            old.max_h != reported.max_h || (evidence.min_w == 0 && old.min_w != reported.min_w) ||
+            (evidence.min_h == 0 && old.min_h != reported.min_h)) {
+          s_.frame_evidence.erase(it);
+        } else {
+          // Only a refusal or identical adjustment expires. Keep an
+          // established floor until an observation contradicts it.
+          if (reported.frame != evidence.observed || (at_ >= evidence.at && at_ - evidence.at >= kFrameEvidenceTTL)) {
+            evidence.repeated = false;
+            evidence.target.reset();
+          }
+          if (reported.frame.w < evidence.min_w || min_w > 0) evidence.min_w = 0;
+          if (reported.frame.h < evidence.min_h || min_h > 0) evidence.min_h = 0;
+          min_w = std::max(min_w, evidence.min_w);
+          min_h = std::max(min_h, evidence.min_h);
+          if (!evidence.target && evidence.min_w == 0 && evidence.min_h == 0) s_.frame_evidence.erase(it);
+        }
+      }
+    }
+    bool changed = old.minimized != reported.minimized || old.fullscreen != reported.fullscreen ||
+                   old.space != reported.space || old.standard != reported.standard ||
+                   old.subrole != reported.subrole || old.min_w != min_w || old.min_h != min_h ||
+                   old.max_w != reported.max_w || old.max_h != reported.max_h;
+    auto generation = old.generation;
+    old = reported;
+    old.generation = generation;
+    old.min_w = min_w;
+    old.min_h = min_h;
+    if (changed) run_hooks(kWindowState, old.id);
   }
 
   // Whether a window is somewhere other than its home.
@@ -926,7 +1267,15 @@ class Reducer {
                           : Failure{"window_closed", std::format("window {} closed", id)});
       }
     }
-    for (WindowId id : closed_ids) s_.homes.erase(id);
+    for (WindowId id : closed_ids) {
+      s_.homes.erase(id);
+      s_.frame_evidence.erase(id);
+      if (auto pending = s_.contenders.find(id); pending != s_.contenders.end()) {
+        fx_.push_back(WatchWindows{pending->second});
+        s_.contenders.erase(pending);
+      }
+    }
+    for (WindowId id : elsewhere_ids) s_.frame_evidence.erase(id);
     if (!s_.dragged.empty()) {
       for (WindowId id : closed_ids) s_.dragged.erase(id);
       for (WindowId id : elsewhere_ids) s_.dragged.erase(id);
@@ -943,26 +1292,49 @@ class Reducer {
     s_.summon.reset();
   }
 
+  void fail_focus(std::string code, std::string message) {
+    reply(s_.focusing->reply, Failure{std::move(code), std::move(message)});
+    s_.focusing.reset();
+  }
+
+  void verify_focus(Pid pid) {
+    auto& p = *s_.focusing;
+    p.phase = FocusPhase::Verifying;
+    p.verifying_since = at_;
+    p.seq = deadline(kVerifyFocusTimeout);
+    fx_.push_back(VerifyFocus{pid, p.seq});
+  }
+
+  void confirm_focus(Pid pid, WindowId id) {
+    if (!s_.focusing || s_.focusing->phase != FocusPhase::Verifying || s_.focusing->id != id ||
+        at_ < s_.focusing->verifying_since || s_.front != pid)
+      return;
+    const RunningApp* app = find_pid(pid);
+    if (!app) return;
+    reply(s_.focusing->reply, Summoned{app->app.bundle_id, pid, "focus", to_ms(at_ - s_.focusing->started)});
+    s_.focusing.reset();
+  }
+
   std::vector<std::string> findings() const {
     std::vector<std::string> out;
     const Capabilities& caps = s_.caps;
-    if (!caps.accessibility) {
+    if (!caps.accessibility && caps.owns_permissions()) {
       out.emplace_back(
-          "Accessibility is not granted. Turn on ssg in System Settings > Privacy & Security > "
-          "Accessibility; hotkeys need it.");
+          "Turn on SSG in System Settings > Privacy & Security > Accessibility. "
+          "If several copies appear, use “Missing or duplicate entries?” in SSG setup.");
     }
-    if (!caps.event_tap) {
-      out.emplace_back("The hotkey event tap could not be created, so key bindings do nothing.");
+    if (caps.accessibility && !caps.event_tap) {
+      out.emplace_back("The hotkey event tap is offline. SSG will retry automatically.");
     }
     if (caps.secure_input) {
       out.emplace_back(
           "Secure Input is on (a password field, or a terminal's Secure Keyboard Entry), so macOS "
           "hides key presses from ssg until it turns off.");
     }
-    if (!caps.under_launchd) {
+    if (!caps.owns_permissions()) {
       out.emplace_back(
-          std::format("ssg is running under {} and uses its Accessibility grant. Started by launchd, ssg needs its "
-                      "own grant.",
+          std::format("SSG uses the Accessibility permissions of {}. To give SSG its own access, stop the foreground "
+                      "daemon and run `ssg service start`.",
                       caps.permission_owner.empty() ? "a terminal" : caps.permission_owner));
     }
     if (!caps.skylight_front) {
@@ -981,7 +1353,9 @@ class Reducer {
   // Answers a client. A command from a key or Lua has no one to answer, so
   // its failure goes to the log instead of vanishing.
   void reply(const std::optional<ReplyTo>& to, Response response) {
-    if (to) {
+    if (to && to->plan) {
+      if (auto result = settle_plan(s_, *to, response)) fx_.push_back(std::move(*result));
+    } else if (to) {
       fx_.push_back(Reply{*to, std::move(response)});
     } else if (auto* failure = std::get_if<Failure>(&response); failure && failure->code != "superseded") {
       fx_.push_back(Log{Log::Level::Error, std::format("{}: {}", failure->code, failure->message)});

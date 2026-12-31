@@ -221,10 +221,11 @@ std::expected<void, std::string> config_loads(const std::string& path) {
   return {};
 }
 
-// Waits for the daemon to settle, prints its doctor, and asks for what it
-// lacks. launchd holds back a job that ran for less than the plist's
+// Only the daemon owns setup. Opening Settings here would stack it on
+// top of setup, even on restart with --no-prompt.
+// launchd holds back a job that ran for less than the plist's
 // ThrottleInterval, so a quick restart takes that long.
-int report(const Paths& p, bool prompt) {
+int report(const Paths& p) {
   std::optional<std::string> raw;
   glz::generic v;
   wait_for(
@@ -237,10 +238,6 @@ int report(const Paths& p, bool prompt) {
       10s);
   if (!raw) return fail(std::format("ssg does not answer; `ssg service log` shows {}", p.log.string()));
   print_result("doctor", *raw);
-  if (prompt && !v["caps"]["accessibility"].get<bool>()) {
-    std::println("\nTurn on ssg in the System Settings window that opens. The keys work as soon as you do.");
-    run({"/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"});
-  }
   return kOk;
 }
 
@@ -272,7 +269,7 @@ int start(const Paths& p, std::span<char*> args) {
   if (!wait_for([&] { return (ran = launchctl({"bootstrap", domain(), p.plist.string()})).ok; }, 2s)) {
     return fail(std::format("launchd would not start ssg: {}", ran.output));
   }
-  return report(p, options->prompt);
+  return report(p);
 }
 
 int stop(const Paths& p) {
@@ -299,7 +296,7 @@ int restart(const Paths& p) {
     }
   }
   if (auto ran = launchctl({"kickstart", "-k", job()}); !ran.ok) return fail(ran.output);
-  return report(p, true);
+  return report(p);
 }
 
 int status(const Paths& p) {
@@ -307,7 +304,7 @@ int status(const Paths& p) {
     std::println("{}", answers() ? "ssg runs, but not under launchd" : "ssg is off; `ssg service start` starts it");
     return kNotRunning;
   }
-  return report(p, false);
+  return report(p);
 }
 
 int follow_log(const Paths& p) {
@@ -323,6 +320,7 @@ std::expected<std::string, std::string> service_plist(const std::string& program
   // the XDG_CONFIG_HOME or SSG_CONFIG that chose it here.
   std::vector<std::string> args{program, "daemon", "--config", options.config_path};
   if (!options.prompt) args.emplace_back("--no-prompt");
+  if (!options.menu) args.emplace_back("--no-menu");
   if (options.listen_only) args.emplace_back("--listen-only");
   if (!options.record_path.empty()) args.insert(args.end(), {"--record", options.record_path});
   std::string arguments;
@@ -362,7 +360,8 @@ int run_service(std::span<char*> args) {
   auto rest = args.empty() ? args : args.subspan(1);
   bool known = action == "start" || action == "stop" || action == "restart" || action == "status" || action == "log";
   if (!known || (action != "start" && !rest.empty())) {
-    std::println(stderr, "usage: ssg service start [--config PATH] [--no-prompt] [--listen-only] [--record FILE]");
+    std::println(stderr,
+                 "usage: ssg service start [--config PATH] [--no-prompt] [--no-menu] [--listen-only] [--record FILE]");
     std::println(stderr, "       ssg service stop | restart | status | log");
     return kUsage;
   }

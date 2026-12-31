@@ -1,7 +1,7 @@
 #pragma once
 
-#include <array>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -19,6 +19,7 @@ inline constexpr std::chrono::milliseconds kReopenTimeout{500};
 inline constexpr std::chrono::milliseconds kFrameTimeout{3000};
 // Raising is one Accessibility call, limited to a second.
 inline constexpr std::chrono::milliseconds kRaiseTimeout{1500};
+inline constexpr std::chrono::milliseconds kVerifyFocusTimeout{1100};
 // How long after a drag ends a window's move still counts as the drag's: the
 // app reports a move after it makes it, sometimes after the release.
 inline constexpr std::chrono::milliseconds kLateDrag{250};
@@ -42,29 +43,30 @@ class InvariantChecker {
 
  private:
   struct App {
-    Pid pid;
-    bool grouped;
+    Pid pid = 0;
+    std::uint32_t tag = 0;  // 1 marks a window group during indexing, later tags mark app reorders.
   };
   struct Owner {
-    WindowId id;
-    Pid pid;
+    WindowId id = 0;
+    Pid pid = 0;
   };
-  bool matches(const State& s) const;
+  bool matches(const State& s);
   bool index(const State& s);
   App& app(Pid pid);
   Owner& window(WindowId id);
 
-  static constexpr std::size_t kApps = 128;
-  static constexpr std::size_t kWindows = 512;
-  std::array<App, 2 * kApps> apps_;
-  std::array<Owner, 2 * kWindows> windows_;
-  std::array<Pid, kApps> pids_;
-  std::array<Owner, kWindows> owners_;
-  std::array<WindowId, kWindows> homes_;
+  // Grow with the desktop and reuse the buffers across events.
+  std::vector<App> apps_;
+  std::vector<Owner> windows_;
+  std::vector<Pid> pids_;
+  std::vector<Owner> owners_;
+  std::vector<Owner> elsewhere_;
+  std::vector<WindowId> homes_;
+  FlatMap<Pid, WindowId> focused_;
+
   unsigned app_shift_ = 0;
   unsigned win_shift_ = 0;
-  std::size_t app_count_ = 0;
-  std::size_t window_count_ = 0;
+  std::uint32_t app_epoch_ = 1;
   bool valid_ = false;
 };
 

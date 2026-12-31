@@ -4,6 +4,7 @@
 #
 #   scripts/release.sh version          the version in CMakeLists.txt
 #   scripts/release.sh bump 0.2.0       set it, and start its CHANGELOG.md section
+#   scripts/release.sh bundle BIN APP   assemble an unsigned bundle for signing
 #   scripts/release.sh package BINARY   sign and archive a built ssg into dist/
 #   scripts/release.sh metadata         write SHA256SUMS, ssg.rb, install.sh and
 #                                       nix/release.json for the archive in dist/
@@ -86,24 +87,33 @@ sign() {
   codesign --verify --strict -R="$(requirement)" "$app"
 }
 
-# The archive is a prefix: bin/ssg leads into libexec/ssg.app. The daemon is
-# an app bundle because macOS grants Accessibility to a bundle by its id, but
-# to a bare executable by its path, which each package upgrade changes.
-cmd_package() {
-  local binary=${1:-} name stage app
+# The development and release builds must agree on the app's identity.
+cmd_bundle() {
+  local binary=${1:-} app=${2:-}
   [[ -x $binary ]] || fail "not an executable: $binary"
   [[ $("$binary" --version) == "ssg $(version)" ]] || fail "$binary is not ssg $(version)"
+  [[ $app == *.app && ! -e $app && ! -L $app ]] || fail "expected a new .app path"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  cp "$binary" "$app/Contents/MacOS/ssg"
+  cp "$root/packaging/ssg.icns" "$app/Contents/Resources/"
+  sed -e "s/@VERSION@/$(version)/" -e "s/@MACOS@/$macos/" "$root/packaging/Info.plist" >"$app/Contents/Info.plist"
+}
+
+# The archive is a prefix: bin/ssg leads into libexec/ssg.app.
+cmd_package() {
+  local binary=${1:-} name stage app
   name=$(basename "$(archive)" .tar.gz)
   stage="$dist/$name"
   app="$stage/libexec/ssg.app"
   rm -rf "$stage"
-  mkdir -p "$stage/bin" "$stage/share/ssg" "$app/Contents/MacOS"
-  cp "$binary" "$app/Contents/MacOS/ssg"
-  sed -e "s/@VERSION@/$(version)/" -e "s/@MACOS@/$macos/" "$root/packaging/Info.plist" >"$app/Contents/Info.plist"
+  mkdir -p "$stage/bin" "$stage/share/ssg"
+  cmd_bundle "$binary" "$app"
   sign "$app"
   codesign --verify --strict "$app"
   ln -s ../libexec/ssg.app/Contents/MacOS/ssg "$stage/bin/ssg"
-  cp "$root/examples/init.lua" "$stage/share/ssg/"
+  cp "$root/examples/init.lua" "$root/examples/reading.lua" "$stage/share/ssg/"
+  mkdir -p "$stage/share/ssg/skills/ssg"
+  cp "$root/skills/ssg/SKILL.md" "$stage/share/ssg/skills/ssg/"
   cp -R "$root/src/config/lua" "$stage/share/ssg/lua" # types, for lua-language-server
   cp "$root/LICENSE" "$root/README.md" "$root/packaging/THIRD_PARTY_LICENSES" "$stage/"
   # Without extended attributes, which GNU tar warns about.
@@ -177,7 +187,7 @@ brew install phongndo/tap/ssg
 ssg service start
 \`\`\`
 
-Enable **ssg** in Accessibility settings. Press **Option-F** for Finder
+Choose **Allow Access** in SSG and enable **SSG** in Accessibility settings. Press **Option-F** for Finder
 and **Option-Q** to switch back.
 
 Without Homebrew, install and start this version directly.
@@ -206,6 +216,7 @@ shift || true
 case $command in
   version) version ;;
   bump) cmd_bump "$@" ;;
+  bundle) cmd_bundle "$@" ;;
   package) cmd_package "$@" ;;
   metadata) cmd_metadata ;;
   requirement) requirement ;;

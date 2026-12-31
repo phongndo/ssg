@@ -40,10 +40,10 @@ TEST_CASE("Lua snapshots stay isolated through reuse, cross-thread release and s
     state.screens = {{1, "main", {}, {}}};
     state.pointer_x = 50;
     state.pointer_y = 60;
-    state.store["layout"] = "old";
+    state.store.set("layout", "old");
     retained = capture();
     REQUIRE(retained);
-    state.store["layout"] = "new";
+    state.store.set("layout", "new");
     state.windows[0].title = "second";
     auto second = capture();
     REQUIRE(second);
@@ -85,13 +85,14 @@ TEST_CASE("the Lua worker can read and release one snapshot while the main threa
       ready = false;
       ready.notify_one();
       if (!current || current->front != i || current->windows.size() != 1 ||
-          current->windows.front().title != std::to_string(i))
+          current->windows.front().title != std::to_string(i) || current->store.at("counter") != std::to_string(i))
         intact = false;
     }
   });
   State state;
   for (int i = 0; i < count; ++i) {
     state.front = i;
+    state.store.set("counter", std::to_string(i));
     state.windows = {{42, i, std::to_string(i), {}}};
     ready.wait(true);
     job = snapshots.capture([&](config::World& w) { w.read(state); });
@@ -100,4 +101,26 @@ TEST_CASE("the Lua worker can read and release one snapshot while the main threa
   }
   worker.join();
   CHECK(intact);
+}
+
+TEST_CASE("queued Lua snapshots share unchanged store values and keep overwritten and erased values alive") {
+  LuaSnapshots snapshots;
+  State state;
+  const std::string large(kMaxStoreValue, 's');
+  state.store.set("stable", large);
+  std::vector<std::shared_ptr<const config::World>> jobs;
+  for (std::size_t i = 0; i < LuaSnapshots::capacity; ++i) {
+    state.store.set("counter", std::to_string(i));
+    auto job = snapshots.capture([&](config::World& w) { w.read(state); });
+    REQUIRE(job);
+    CHECK(job->store.at("stable").data() == state.store.at("stable").data());
+    jobs.push_back(std::move(job));
+  }
+  state.store.erase("stable");
+  state.store.set("counter", "done");
+  CHECK_FALSE(state.store.contains("stable"));
+  for (std::size_t i = 0; i < jobs.size(); ++i) {
+    CHECK(jobs[i]->store.at("stable") == large);
+    CHECK(jobs[i]->store.at("counter") == std::to_string(i));
+  }
 }

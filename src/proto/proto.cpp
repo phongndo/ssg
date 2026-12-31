@@ -1,5 +1,7 @@
 #include "proto/proto.hpp"
 
+#include "core/plan.hpp"
+
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
@@ -33,9 +35,9 @@ constexpr MethodInfo kMethods[] = {
     {"summon", "Bring an app to the front with a window, launching it if needed: app=<bundle id> [launch=false]", "app",
      R"({"app":"md.obsidian"})", "", "launch"},
     {"focus.previous", "Bring back the app that was in front before this one", ""},
-    {"window.focus", "Raise a window and bring its app forward: id=<window id>", "id", R"({"id":42})", "id"},
+    {"window.focus", "Raise a window and bring its app forward: id=<window id>", "id", R"({"id":42})", "id generation"},
     {"window.frame", "Move and resize a window: id=<window id> x= y= w= h=, points from the screen's top left", "id",
-     R"({"id":42,"x":0,"y":25,"w":800,"h":600})", "id x y w h"},
+     R"({"id":42,"x":0,"y":25,"w":800,"h":600})", "id x y w h generation"},
     {"wait.front", "Wait until an app is in front: app=<bundle id> [timeout_ms=2000]", "app",
      R"({"app":"md.obsidian"})", "timeout_ms"},
     {"ping", "Check that the daemon answers", ""},
@@ -44,6 +46,15 @@ constexpr MethodInfo kMethods[] = {
     {"doctor", "Check permissions, the event tap and the config", ""},
     {"store.set", "Keep a string until ssg stops, for Lua state that survives reloads: key= value= (empty removes)",
      "key", R"({"key":"layout","value":"{}"})"},
+    {"apply", "Validate and apply one arrangement, or preview with --plan", "",
+     R"({"frames":[{"id":42,"x":0,"y":25,"w":800,"h":600}],"dry_run":true})", "revision", "dry_run"},
+    {"subscribe", "Stream changes as NDJSON, optionally selecting channel=all|focus|windows|screens|apps", "channel"},
+    {"sync", "Read state after all previously queued reducer work", ""},
+    {"explain", "Show placement and eligibility for the focused window or a window ID", "id", R"({"id":42})", "id",
+     "focused"},
+    {"pause", "Pause hotkeys and window changes until resume or restart", ""},
+    {"resume", "Re-enable hotkeys and window changes", ""},
+    {"toggle", "Switch between paused and active", ""},
 };
 
 struct Envelope {
@@ -85,10 +96,30 @@ std::expected<Command, RequestError> read_params(std::string_view params) {
 
 using Reader = std::expected<Command, RequestError> (*)(std::string_view);
 
+// The two selectors are exclusive. Distinguish an omitted id from an
+// explicitly supplied zero, which never denotes the focused window.
+struct ExplainParams {
+  std::optional<WindowId> id;
+  std::optional<bool> focused;
+};
+
+std::expected<Command, RequestError> read_explain(std::string_view params) {
+  ExplainParams target;
+  if (auto ec = glz::read<kStrict>(target, params))
+    return std::unexpected(RequestError{"", kInvalidParams, describe("bad parameters", ec, params)});
+  if (target.id && *target.id && !target.focused) return Command{Explain{*target.id}};
+  if (!target.id && target.focused.value_or(false)) return Command{Explain{0, true}};
+  return std::unexpected(RequestError{"", kInvalidParams, "explain needs either a positive window id or focused=true"});
+}
+
 Reader find_reader(std::string_view method) noexcept {
   if (method.empty()) return nullptr;
   switch (method[0]) {
+    case 'a': return method == "apply" ? &read_params<Apply> : nullptr;
+    case 'e': return method == "explain" ? &read_explain : nullptr;
     case 's':
+      if (method == "subscribe") return &read_params<Subscribe>;
+      if (method == "sync") return &read_params<Sync>;
       if (method == "summon") return &read_params<Summon>;
       if (method == "state") return &read_params<QueryState>;
       if (method == "store.set") return &read_params<StoreSet>;
@@ -98,15 +129,31 @@ Reader find_reader(std::string_view method) noexcept {
       if (method == "window.focus") return &read_params<WindowFocus>;
       if (method == "wait.front") return &read_params<WaitFront>;
       return nullptr;
-    case 'p': return method == "ping" ? &read_params<Ping> : nullptr;
+    case 'p':
+      if (method == "pause") return &read_params<Pause>;
+      return method == "ping" ? &read_params<Ping> : nullptr;
     case 'f': return method == "focus.previous" ? &read_params<FocusPrevious> : nullptr;
-    case 'r': return method == "reload" ? &read_params<Reload> : nullptr;
+    case 'r':
+      if (method == "resume") return &read_params<Resume>;
+      return method == "reload" ? &read_params<Reload> : nullptr;
+    case 't': return method == "toggle" ? &read_params<Toggle> : nullptr;
     case 'd': return method == "doctor" ? &read_params<Doctor> : nullptr;
     default: return nullptr;
   }
 }
 
 std::optional<std::string> validate(const Command& command) {
+  if (auto* c = std::get_if<Subscribe>(&command); c && c->channel != "all" && c->channel != "focus" &&
+                                                  c->channel != "windows" && c->channel != "apps" &&
+                                                  c->channel != "screens")
+    return "unknown subscription channel";
+  if (auto* c = std::get_if<Apply>(&command)) {
+    if (c->frames.size() > kMaxPlanFrames || (c->frames.empty() && !c->focus))
+      return "apply needs 1 to 256 frames or a focus target";
+    for (const auto& frame : c->frames)
+      if (auto error = validate(Command{frame})) return error;
+    if (c->focus && !c->focus->id) return "apply focus needs a window id";
+  }
   if (auto* c = std::get_if<Summon>(&command); c && c->app.empty()) {
     return "summon needs app, a bundle id such as md.obsidian";
   }
@@ -174,7 +221,7 @@ void write_running_app(JsonWriter& w, const RunningApp& a) {
   w.ch('}');
 }
 
-void write_window(JsonWriter& w, const Window& win) {
+void write_window(JsonWriter& w, const State& st, const Window& win, const RunningApp* app) {
   w.raw(R"({"id":)");
   w.integer(win.id);
   w.raw(R"(,"pid":)");
@@ -191,6 +238,36 @@ void write_window(JsonWriter& w, const Window& win) {
   w.boolean(win.fullscreen);
   w.raw(R"(,"space":)");
   w.integer(win.space);
+  w.lit(R"(,"generation":)");
+  w.integer(win.generation);
+  w.lit(R"(,"subrole":)");
+  w.string(win.subrole);
+  // Most AX windows do not expose size bounds.
+  if (win.min_w == 0 && win.min_h == 0 && win.max_w == 0 && win.max_h == 0) {
+    w.lit(R"(,"min_w":0,"min_h":0,"max_w":0,"max_h":0)");
+  } else {
+    w.lit(R"(,"min_w":)");
+    w.number(win.min_w);
+    w.lit(R"(,"min_h":)");
+    w.number(win.min_h);
+    w.lit(R"(,"max_w":)");
+    w.number(win.max_w);
+    w.lit(R"(,"max_h":)");
+    w.number(win.max_h);
+  }
+  w.lit(R"(,"hidden":)");
+  w.boolean(app && app->hidden);
+  if (app) {
+    w.lit(R"(,"app":)");
+    w.string(app->app.bundle_id);
+  }
+  w.lit(R"(,"focused":)");
+  auto f = st.focused.find(win.pid);
+  w.boolean(st.front == win.pid && f != st.focused.end() && f->second == win.id);
+  if (auto h = st.homes.find(win.id); h != st.homes.end()) {
+    w.lit(R"(,"home":)");
+    write_rect(w, h->second);
+  }
   w.ch('}');
 }
 
@@ -205,6 +282,8 @@ void write_screen(JsonWriter& w, const Screen& s) {
   write_rect(w, s.visible);
   w.raw(R"(,"space":)");
   w.integer(s.space);
+  w.lit(R"(,"uuid":)");
+  w.string(s.uuid);
   w.ch('}');
 }
 
@@ -225,6 +304,8 @@ void write_capabilities(JsonWriter& w, const Capabilities& c) {
   w.boolean(c.accessibility);
   w.raw(R"(,"event_tap":)");
   w.boolean(c.event_tap);
+  w.lit(R"(,"listen_only":)");
+  w.boolean(c.listen_only);
   w.raw(R"(,"secure_input":)");
   w.boolean(c.secure_input);
   w.raw(R"(,"skylight_front":)");
@@ -253,6 +334,10 @@ void write_command_params(JsonWriter& w, const Command& command) {
         } else if constexpr (std::is_same_v<T, WindowFocus>) {
           w.raw(R"({"id":)");
           w.integer(c.id);
+          if (c.generation) {
+            w.lit(R"(,"generation":)");
+            w.integer(c.generation);
+          }
           w.ch('}');
         } else if constexpr (std::is_same_v<T, WindowFrame>) {
           w.raw(R"({"id":)");
@@ -265,6 +350,10 @@ void write_command_params(JsonWriter& w, const Command& command) {
           w.number(c.w);
           w.raw(R"(,"h":)");
           w.number(c.h);
+          if (c.generation) {
+            w.lit(R"(,"generation":)");
+            w.integer(c.generation);
+          }
           w.ch('}');
         } else if constexpr (std::is_same_v<T, WaitFront>) {
           w.raw(R"({"app":)");
@@ -272,6 +361,16 @@ void write_command_params(JsonWriter& w, const Command& command) {
           w.raw(R"(,"timeout_ms":)");
           w.integer(c.timeout_ms);
           w.ch('}');
+        } else if constexpr (std::is_same_v<T, Explain>) {
+          if (c.focused) {
+            w.lit(R"({"focused":true})");
+          } else {
+            w.lit(R"({"id":)");
+            w.integer(c.id);
+            w.ch('}');
+          }
+        } else if constexpr (std::is_same_v<T, Apply> || std::is_same_v<T, Subscribe>) {
+          w.raw(glz::write_json(c).value());
         } else if constexpr (std::is_same_v<T, StoreSet>) {
           w.raw(R"({"key":)");
           w.string(c.key);
@@ -329,9 +428,17 @@ void write_response_result(JsonWriter& w, const Response& response) {
           w.raw(R"({"key":)");
           w.string(r.key);
           w.ch('}');
+        } else if constexpr (std::is_same_v<T, Applied>) {
+          w.raw(glz::write_json(r).value());
+        } else if constexpr (std::is_same_v<T, PauseStatus>) {
+          w.lit(R"({"paused":)");
+          w.boolean(r.paused);
+          w.ch('}');
         } else if constexpr (std::is_same_v<T, DoctorReport>) {
           w.raw(R"({"version":)");
           w.string(kVersion);
+          w.lit(R"(,"paused":)");
+          w.boolean(r.paused);
           w.raw(R"(,"caps":)");
           write_capabilities(w, r.caps);
           w.raw(R"(,"config":)");
@@ -352,6 +459,10 @@ void write_response_result(JsonWriter& w, const Response& response) {
 void write_state(JsonWriter& w, const State& st) {
   w.raw(R"({"version":)");
   w.string(kVersion);
+  w.lit(R"(,"paused":)");
+  w.boolean(st.paused);
+  w.lit(R"(,"revision":)");
+  w.integer(layout_revision(st));
   if (st.front) {
     w.raw(R"(,"front":)");
     w.integer(*st.front);
@@ -362,9 +473,15 @@ void write_state(JsonWriter& w, const State& st) {
     write_running_app(w, st.apps[i]);
   }
   w.raw(R"(],"windows":[)");
+  const RunningApp* owner = nullptr;
   for (std::size_t i = 0; i < st.windows.size(); ++i) {
     if (i > 0) w.ch(',');
-    write_window(w, st.windows[i]);
+    const auto& win = st.windows[i];
+    if (i == 0 || win.pid != st.windows[i - 1].pid) {
+      auto app = std::ranges::find(st.apps, win.pid, &RunningApp::pid);
+      owner = app != st.apps.end() ? &*app : nullptr;
+    }
+    write_window(w, st, win, owner);
   }
   w.raw(R"(],"focused":{)");
   bool first_f = true;
@@ -696,6 +813,20 @@ struct ReplyEnvelope {
 }  // namespace wire
 using namespace wire;
 
+void write_state_window(JsonWriter& w, const State& st, const Window& win, const RunningApp* owner) {
+  wire::write_window(w, st, win, owner);
+}
+
+std::string state_window_json(const State& st, const Window& win) {
+  JsonWriter w;
+  auto app = std::ranges::find(st.apps, win.pid, &RunningApp::pid);
+  write_state_window(w, st, win, app != st.apps.end() ? &*app : nullptr);
+  const bool invalid = w.has_invalid_utf8();
+  auto result = w.take();
+  if (invalid) ensure_valid_utf8(result);
+  return result;
+}
+
 // True if `text` is exactly one JSON number: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
 bool json_number(std::string_view text) {
   return skip_json_number(text.data(), text.data() + text.size()) == text.data() + text.size();
@@ -724,7 +855,9 @@ std::optional<std::string> canonical_id(std::string_view raw) {
     }
     if (simple) return std::string(raw);
     std::string decoded;
-    if (glz::read<kLenient>(decoded, raw)) return std::nullopt;
+    // Reject an invalid id instead of conflating it with a different
+    // request whose valid id already contains a replacement character.
+    if (glz::read<kLenient>(decoded, raw) || !is_valid_utf8(decoded)) return std::nullopt;
     JsonWriter w(decoded.size() + 8);
     w.string(decoded);
     return w.take();
@@ -863,12 +996,17 @@ struct FastParamReader {
 std::optional<Command> try_parse_params_fast(std::string_view method, std::string_view params) {
   FastParamReader r{params.data(), params.data() + params.size()};
   if (!r.ch('{')) return std::nullopt;
-  if (method == "ping" || method == "focus.previous" || method == "state" || method == "reload" || method == "doctor") {
+  if (method == "ping" || method == "focus.previous" || method == "state" || method == "sync" || method == "reload" ||
+      method == "doctor" || method == "pause" || method == "resume" || method == "toggle") {
     if (!r.ch('}') || !r.at_end()) return std::nullopt;
     if (method == "ping") return Command{Ping{}};
     if (method == "focus.previous") return Command{FocusPrevious{}};
     if (method == "state") return Command{QueryState{}};
+    if (method == "sync") return Command{Sync{}};
     if (method == "reload") return Command{Reload{}};
+    if (method == "pause") return Command{Pause{}};
+    if (method == "resume") return Command{Resume{}};
+    if (method == "toggle") return Command{Toggle{}};
     return Command{Doctor{}};
   }
   if (method == "window.frame") {
@@ -879,6 +1017,8 @@ std::optional<Command> try_parse_params_fast(std::string_view method, std::strin
         if (!r.plain_string(k) || !r.ch(':')) return std::nullopt;
         if (k == "id") {
           if (!r.integer(c.id)) return std::nullopt;
+        } else if (k == "generation") {
+          if (!r.integer(c.generation)) return std::nullopt;
         } else if (k == "x") {
           if (!r.decimal_double(c.x)) return std::nullopt;
         } else if (k == "y") {
@@ -902,7 +1042,14 @@ std::optional<Command> try_parse_params_fast(std::string_view method, std::strin
     if (!r.ch('}')) {
       while (true) {
         std::string_view k;
-        if (!r.plain_string(k) || !r.ch(':') || k != "id" || !r.integer(c.id)) return std::nullopt;
+        if (!r.plain_string(k) || !r.ch(':')) return std::nullopt;
+        if (k == "id") {
+          if (!r.integer(c.id)) return std::nullopt;
+        } else if (k == "generation") {
+          if (!r.integer(c.generation)) return std::nullopt;
+        } else {
+          return std::nullopt;
+        }
         if (r.ch('}')) break;
         if (!r.ch(',')) return std::nullopt;
       }
@@ -1174,8 +1321,18 @@ std::string reply_line(std::string_view id, const Response& response) {
 }
 
 std::string state_line(std::string_view id, const State& st) {
-  std::size_t hint = 512 + st.apps.size() * 96 + st.windows.size() * 192 + st.bindings.size() * 96;
+  std::size_t hint = 512 + st.apps.size() * 96 + st.windows.size() * 400 + st.bindings.size() * 96;
   return result_line(id, hint, [&](JsonWriter& w) { write_state(w, st); });
+}
+
+std::string explain_line(std::string_view id, std::string_view window, std::string_view policy) {
+  return result_line(id, 64 + id.size() + window.size() + policy.size(), [&](JsonWriter& w) {
+    w.raw(R"({"window":)");
+    w.raw_checked(window);
+    w.raw(R"(,"policy":)");
+    w.raw_checked(policy);
+    w.ch('}');
+  });
 }
 
 std::string error_line(std::string_view id, int code, std::string_view message, std::string_view data_code) {

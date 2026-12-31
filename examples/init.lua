@@ -5,6 +5,9 @@
 -- Settings > Keyboard > Keyboard Shortcuts > Mission Control > "Switch to
 -- Desktop N".
 
+-- Uncomment for a white outline on the focused window.
+-- ssg.highlight(true)
+
 -- Summon an app: bring it to the front with a window, or launch it. These
 -- ship with macOS; add your own by bundle id, which a terminal will tell you:
 --   osascript -e 'id of app "Slack"'
@@ -49,6 +52,7 @@ local tile = require("ssg.tile")
 tile.setup {
   layout = "stack",  -- for each Desktop until you pick another
   gap = 10,
+  -- drag_preview = false,  -- hide the white swap target while dragging
   float = { "com.apple.systempreferences" },
 }
 
@@ -76,3 +80,11 @@ ssg.bind("alt-shift-tab", function() tile.cycle(-1) end)
 ssg.bind("alt-shift-equal", function() tile.grow(0.05) end) -- a bigger share for this window
 ssg.bind("alt-shift-minus", function() tile.grow(-0.05) end)
 ssg.bind("alt-shift-b", function() tile.balance() end)     -- even out the splits
+
+-- Optional BSP groups and layout history. Pick your own free chords.
+-- ssg.bind("alt-g", function() tile.group("right") end)
+-- ssg.bind("alt-shift-g", tile.ungroup)
+-- ssg.bind("alt-shift-n", tile.next_in_group)
+-- ssg.bind("alt-z", tile.undo)
+-- ssg.bind("alt-shift-z", tile.redo)
+-- ssg.bind("alt-period", function() tile.layout("scroll") end)

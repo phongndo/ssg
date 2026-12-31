@@ -91,13 +91,6 @@ Time now() {
   return std::chrono::steady_clock::now().time_since_epoch();
 }
 
-void run_loop() {
-  // CFRunLoopRun alone leaves NSScreen.visibleFrame cached across Dock changes.
-  [NSApplication sharedApplication];
-  [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
-  [NSApp run];
-}
-
 void stop_loop() {
   [NSApp stop:nil];
   // A stop from a dispatch source needs an event to wake nextEventMatchingMask.
@@ -130,10 +123,9 @@ void on_main_at(Time at, std::function<void()> fn) {
   });
 }
 
-Capabilities probe(bool prompt) {
+Capabilities probe() {
   Capabilities caps;
-  NSDictionary* options = @{(__bridge NSString*)kAXTrustedCheckOptionPrompt : @(prompt)};
-  caps.accessibility = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+  caps.accessibility = AXIsProcessTrusted();
   caps.secure_input = IsSecureEventInputEnabled();
   caps.skylight_front = set_front_process() != nullptr;
   caps.spaces = spaces::available();
@@ -162,14 +154,22 @@ void log(Log::Level level, std::string_view message) {
 }
 
 struct Workspace::Impl {
-  Post post;
+  std::shared_ptr<Post> sink;
   std::vector<id> observers;
+
+  // A notification or launch completion can already be queued when the
+  // workspace stops. Such callbacks must neither own nor outlive the sink.
+  auto reporter() const {
+    return [weak = std::weak_ptr<Post>(sink)](Event event) {
+      if (auto live = weak.lock()) (*live)(std::move(event));
+    };
+  }
 };
 
 std::unique_ptr<Workspace> Workspace::start(Post post) {
   auto impl = std::make_unique<Impl>();
-  impl->post = std::move(post);
-  Impl* raw = impl.get();
+  impl->sink = std::make_shared<Post>(std::move(post));
+  auto emit = impl->reporter();
   NSNotificationCenter* center = NSWorkspace.sharedWorkspace.notificationCenter;
   NSOperationQueue* main = NSOperationQueue.mainQueue;
 
@@ -180,14 +180,14 @@ std::unique_ptr<Workspace> Workspace::start(Post post) {
                                                  queue:main
                                             usingBlock:^(NSNotification* note) {
                                               NSRunningApplication* app = app_of(note);
-                                              if (regular(app)) raw->post(AppLaunched{running(app), now()});
+                                              if (regular(app)) emit(AppLaunched{running(app), now()});
                                             }]);
   impl->observers.push_back([center addObserverForName:NSWorkspaceDidTerminateApplicationNotification
                                                 object:nil
                                                  queue:main
                                             usingBlock:^(NSNotification* note) {
                                               NSRunningApplication* app = app_of(note);
-                                              if (app) raw->post(AppTerminated{app.processIdentifier, now()});
+                                              if (app) emit(AppTerminated{app.processIdentifier, now()});
                                             }]);
   for (NSNotificationName name :
        @[ NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidUnhideApplicationNotification ]) {
@@ -197,7 +197,7 @@ std::unique_ptr<Workspace> Workspace::start(Post post) {
                                                    queue:main
                                               usingBlock:^(NSNotification* note) {
                                                 NSRunningApplication* app = app_of(note);
-                                                if (app) raw->post(AppHidden{app.processIdentifier, hidden, now()});
+                                                if (app) emit(AppHidden{app.processIdentifier, hidden, now()});
                                               }]);
   }
   impl->observers.push_back([center addObserverForName:NSWorkspaceDidActivateApplicationNotification
@@ -209,8 +209,8 @@ std::unique_ptr<Workspace> Workspace::start(Post post) {
                                               Time at = now();
                                               // An app can turn regular after it launches; the core
                                               // ignores a launch it already knows.
-                                              if (regular(app)) raw->post(AppLaunched{running(app), at});
-                                              raw->post(AppActivated{app.processIdentifier, at});
+                                              if (regular(app)) emit(AppLaunched{running(app), at});
+                                              emit(AppActivated{app.processIdentifier, at});
                                             }]);
   return std::unique_ptr<Workspace>(new Workspace(std::move(impl)));
 }
@@ -218,6 +218,7 @@ std::unique_ptr<Workspace> Workspace::start(Post post) {
 Workspace::Workspace(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Workspace::~Workspace() {
+  impl_->sink.reset();
   NSNotificationCenter* center = NSWorkspace.sharedWorkspace.notificationCenter;
   for (id observer : impl_->observers) [center removeObserver:observer];
 }
@@ -299,7 +300,7 @@ void Workspace::launch(const AppRef& app) {
   } else if (bundle_id && bundle_id.length > 0) {
     url = [workspace URLForApplicationWithBundleIdentifier:bundle_id];
   }
-  Post post = impl_->post;
+  auto post = impl_->reporter();
   std::string bundle = app.bundle_id;
   if (!url) {
     post(LaunchFailed{bundle, std::format("no app with bundle id {} is installed", bundle), now()});

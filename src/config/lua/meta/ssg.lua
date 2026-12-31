@@ -19,6 +19,12 @@
 ---@field launch? boolean false: never launch it, only bring it forward
 
 ---@class ssg.Window
+---@field generation integer window lifetime identifier
+---@field subrole string native AX subrole
+---@field min_w number minimum width, zero if unknown
+---@field min_h number minimum height, zero if unknown
+---@field max_w number maximum width, zero if unknown
+---@field max_h number maximum height, zero if unknown
 ---@field id integer macOS's window number, stable for the window's life
 ---@field pid integer
 ---@field app? string its app's bundle id
@@ -34,6 +40,7 @@
 
 ---@class ssg.Screen
 ---@field id integer CGDirectDisplayID
+---@field uuid string durable display identifier or empty if unknown
 ---@field name string
 ---@field frame ssg.Rect the whole display
 ---@field visible ssg.Rect without the menu bar and the Dock
@@ -44,17 +51,23 @@
 ---@field y number
 
 ---@alias ssg.Method
+---| "apply"          # checked arrangement
 ---| "summon"         # app=<bundle id> [launch=false]
 ---| "focus.previous" # back to the app in front before this one
 ---| "window.focus"   # id=<window id>
 ---| "window.frame"   # id= x= y= w= h=
----| "wait.front"     # app=<bundle id> [timeout_ms=2000]
+---| "reload"         # reload the active config
+---| "pause"          # pause hotkeys and window changes
+---| "resume"         # resume hotkeys and window changes
+---| "toggle"         # switch between paused and active
+---| "ping"           # no reply in Lua
+---| "doctor"         # no reply in Lua
 ---| "store.set"      # key= value= (empty removes)
 
 ---@alias ssg.Event
 ---| "window.created" # a window opened while ssg runs
 ---| "window.closed"  # a window closed or its app quit; passed as last seen
----| "window.state"   # minimized or restored, full screen, Desktop, hidden
+---| "window.state"   # minimized or restored, full screen, Desktop, hidden, role, constraints
 ---| "window.changed" # you moved or resized it with the mouse and let go
 
 ---@class ssg
@@ -63,6 +76,15 @@ ssg = {}
 ---The version of the running ssg.
 ---@type string
 ssg.version = ""
+
+---@class ssg.Highlight
+---@field color? string Hex RGB color in #RRGGBB form. Defaults to white.
+---@field width? number Stroke width in points, 0.5 to 12. Defaults to 2.
+---@field radius? number Corner radius in points, 0 to 64. Defaults to 12.
+
+---Outline the focused window. Set at the top level of the config. Off by default.
+---@param options boolean|ssg.Highlight
+function ssg.highlight(options) end
 
 ---Binds a key, such as "alt-shift-h", to a command or a Lua function.
 ---@param chord string
@@ -113,3 +135,15 @@ function ssg.pointer() end
 ---@param key string
 ---@return string?
 function ssg.store(key) end
+
+---The current multi-window event, hook index, and total, when safe to batch.
+---@return integer?, integer?, integer?
+function ssg.batch() end
+
+---@return integer
+function ssg.revision() end
+
+---@class ssg.Plan
+---@field frame fun(self:ssg.Plan, window:ssg.Window|integer, rect:ssg.Rect):ssg.Plan
+---@field focus fun(self:ssg.Plan, window:ssg.Window|integer):ssg.Plan
+---@field apply fun(self:ssg.Plan)

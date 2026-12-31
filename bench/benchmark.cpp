@@ -5,11 +5,13 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <optional>
 #include <print>
 #include <ranges>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -18,6 +20,7 @@
 #include <vector>
 
 #include "config/config.hpp"
+#include "core/plan.hpp"
 #include "core/reduce.hpp"
 #include "daemon/lua_snapshots.hpp"
 #include "proto/proto.hpp"
@@ -35,6 +38,7 @@ std::vector<Effect> dispatch(State& s, const Event& event) {
 
 State desktop(int apps, int per_app) {
   State s;
+  s.caps.accessibility = true;
   s.screens = {{1, "Built-in", {0, 0, 1728, 1117}, {0, 33, 1728, 1084}, 5}};
   for (int i = 0; i < apps; ++i) {
     Pid pid = 314 + 113 * i;
@@ -43,6 +47,7 @@ State desktop(int apps, int per_app) {
       auto id = static_cast<WindowId>(1010 + i + 101 * j);
       auto title = j % 2 ? std::format("Design notes — workspace {} / window {}", i, j) : "Terminal";
       s.windows.push_back({id, pid, title, {10, 50, 900, 700}, true, false, false, 5});
+      s.windows.back().generation = s.next_generation++;
       s.homes[id] = s.windows.back().frame;
       s.focused[pid] = id;
     }
@@ -51,7 +56,8 @@ State desktop(int apps, int per_app) {
   s.bindings.push_back({{12, kAlt}, FocusPrevious{}, "init.lua:30"});
   s.hooks.push_back({std::string(kWindowChanged), {1, 2}, "init.lua:41"});
   s.config = {"/home/example/.config/ssg/init.lua", true, "", s.bindings.size()};
-  for (int i = 0; i < 4; ++i) s.store[std::format("layout{}", i)] = std::string(2048, 's');
+  for (int i = 0; i < 4; ++i)
+    dispatch(s, ScriptCommand{StoreSet{std::format("layout{}", i), std::string(2048, 's')}, {}});
   return s;
 }
 
@@ -141,11 +147,38 @@ struct Keys {
   State s;
   LuaSnapshots snapshots;
 
-  explicit Keys(State state) : s(std::move(state)) {
+  explicit Keys(State state, const std::string& path = SSG_EXAMPLE_CONFIG) : s(std::move(state)) {
     config::World world;
     world.read(s);
-    auto config = lua.load(SSG_EXAMPLE_CONFIG, world).value();
+    auto config = lua.load(path, world).value();
     dispatch(s, ConfigLoaded{std::move(config.bindings), std::move(config.hooks), {}});
+  }
+
+  std::uint64_t batch_id = 0;
+
+  // One listing, one snapshot, N ordered calls, as in the daemon. Count
+  // writes so the benchmark also detects accidental quadratic fan-out.
+  std::size_t listing(const Event& event, std::size_t expected_frames) {
+    auto effects = dispatch(s, event);
+    auto count = config::batch_size(effects);
+    if (count != 32) throw std::runtime_error("expected 32 window hooks");
+    auto snapshot = snapshots.capture([&](config::World& w) { w.read(s); });
+    config::Batch batch{++batch_id, 0, count};
+    std::size_t frames = 0, saves = 0;
+    for (auto& effect : effects) {
+      auto* hook = std::get_if<CallLua>(&effect);
+      if (!hook) continue;
+      ++batch.index;
+      auto commands =
+          lua.call(hook->function, *snapshot, std::chrono::milliseconds(200), hook->window, hook->gone, batch).value();
+      for (const auto& cmd : commands) {
+        if (std::holds_alternative<WindowFrame>(cmd)) ++frames;
+        if (std::holds_alternative<StoreSet>(cmd)) ++saves;
+      }
+    }
+    if (frames != expected_frames || saves != 1)
+      throw std::runtime_error(std::format("burst emitted {} frames and {} saves", frames, saves));
+    return frames + saves;
   }
 
   std::size_t key(Chord chord) {
@@ -185,10 +218,99 @@ void measure(std::string_view name, int repeats, std::size_t batch, Run run, std
   std::ranges::sort(times);
   std::println("{}\t{:.2f}\t{}", name, times[times.size() / 2], count);
 }
+
+void arrangement(std::string_view name, State arranged, int repeats) {
+  // A guarded arrangement up to the frame limit, with out-of-order
+  // readbacks and an exact focus confirmation. No real AX latency here.
+  Apply plan;
+  auto windows = arranged.windows | std::views::take(kMaxPlanFrames);
+  for (const auto& w : windows) plan.frames.push_back({w.id, 10, 50, 900, 700, w.generation});
+  bool left = false;
+  measure(name, repeats, 1, [&] {
+    left = !left;
+    for (auto& frame : plan.frames) frame.x = left ? 0 : 10;
+    const auto& target = arranged.windows[left ? 0 : 1];
+    plan.focus = WindowFocus{target.id, target.generation};
+    plan.revision = layout_revision(arranged);
+    auto effects = dispatch(arranged, RequestReceived{{1, "1"}, plan, {}});
+    if (arranged.framing.size() != plan.frames.size() || !arranged.focusing)
+      throw std::runtime_error("incomplete plan dispatch");
+    for (auto& win : std::views::reverse(windows)) {
+      auto op = arranged.framing.at(win.id);
+      auto observed = win;
+      observed.frame = op.target;
+      dispatch(arranged, WindowFramed{win.id, op.seq, observed, "", {}});
+    }
+    dispatch(arranged, WindowRaised{target.id, arranged.focusing->seq, "", {}});
+    auto settled =
+        dispatch(arranged, WindowFocused{target.pid, target.id, {}, arranged.focusing->seq, target.generation});
+    if (settled.size() != 1 || !arranged.plans.empty() ||
+        !std::get<Applied>(std::get<Reply>(settled.front()).response).complete)
+      throw std::runtime_error("incomplete plan settlement");
+    return effects.size();
+  });
+}
+
+long history_heap(int depth) {
+  auto s = desktop(8, 16);
+  dispatch(s, ScriptCommand{StoreSet{"depth", std::to_string(depth)}, {}});
+  const auto fixture = std::filesystem::path(SSG_EXAMPLE_CONFIG).parent_path().parent_path() / "bench" / "history.lua";
+  Keys k(std::move(s), fixture.string());
+  k.key(parse_chord("alt-1").value());
+  const auto grow = parse_chord("alt-2").value(), shrink = parse_chord("alt-3").value();
+  for (int i = 0; i < 32; ++i) {
+    if (k.key(i % 2 ? shrink : grow) < 2) throw std::runtime_error("history fixture did not change a split");
+  }
+  k.key(parse_chord("alt-4").value());
+  return std::stol(k.s.store.at("heap"));
+}
+
+void scale() {
+  arrangement("arrange256", desktop(16, 16), 6);
+  auto large = desktop(64, 16);
+  auto events = activity(large);
+  measure("events1024", 3, events.size(), [&] { return play(large, events, std::identity{}); });
+  arrangement("arrange1024", desktop(64, 16), 2);
+  const auto idle = history_heap(0), full = history_heap(32);
+  std::println("lua_bytes\t{}\t{}", full, full - idle);
+
+  // Simulate a stalled Lua queue. Count distinct live backing bytes, not
+  // allocator or process overhead. Every callback sees the full payload.
+  State s = desktop(4, 4);
+  std::array<std::string, 4> keys;
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    keys[i] = std::format("layout{}", i);
+    dispatch(s, ScriptCommand{StoreSet{keys[i], std::string(65536, static_cast<char>('a' + i))}, {}});
+  }
+  LuaSnapshots snapshots;
+  auto batch = [&] {
+    std::array<std::shared_ptr<const config::World>, LuaSnapshots::capacity> jobs;
+    for (auto& job : jobs) {
+      job = snapshots.capture([&](config::World& w) { w.read(s); });
+      if (!job || job->store.at("layout3").back() != 'd') throw std::runtime_error("snapshot mismatch");
+    }
+    return jobs;
+  };
+  {
+    std::set<const char*> buffers;
+    const auto jobs = batch();
+    for (const auto& key : keys) {
+      buffers.insert(s.store.at(key).data());
+      for (const auto& job : jobs) buffers.insert(job->store.at(key).data());
+    }
+    std::println("store_bytes\t{}\t{}", buffers.size() * 65536, jobs.size());
+  }
+  measure("snapshot16", 25, 1, [&] { return batch().size(); });
+}
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
   using namespace ssg;
+  if (argc == 2 && std::string_view(argv[1]) == "--scale") {
+    scale();
+    return 0;
+  }
+  if (argc != 1) throw std::runtime_error("usage: ssg_benchmark [--scale]");
   State normal = desktop(12, 3), large = desktop(80, 5), listing = desktop(20, 5);
   auto events = activity(normal), busy = activity(large), lists = listings(listing);
   auto checked = verify_listings(listing, lists);
@@ -239,6 +361,17 @@ int main() try {
     std::size_t n = 0;
     for (auto key : actions) n += tiles.key(key);
     return n;
+  });
+
+  arrangement("arrange", desktop(4, 8), 100);
+
+  Keys burst(desktop(1, 0));
+  burst.key(parse_chord("alt-slash").value());
+  Event open = WindowsListed{314, desktop(1, 32).windows, std::nullopt, {}};
+  Event close = WindowsListed{314, {}, std::nullopt, {}};
+  measure("burst", 30, 1, [&] {
+    auto n = burst.listing(open, 32);
+    return n + burst.listing(close, 0);
   });
 
   std::vector<std::string> lines;

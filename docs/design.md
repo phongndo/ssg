@@ -1,6 +1,6 @@
 # ssg design
 
-ssg is a headless window manager for macOS, for people who drive their Mac
+ssg is a window manager for macOS, for people who drive their Mac
 from the keyboard and from scripts. It aims to be fast, small, and to feel like
 part of macOS. This document records the decisions behind it and the shape of
 the code. [research/prior-art.md](research/prior-art.md) holds the evidence
@@ -10,21 +10,22 @@ from other window managers.
 
 - **SIP stays on.** ssg uses only what works with System Integrity Protection
   enabled: public APIs, the Accessibility API, and a few SkyLight calls that
-  need no scripting addition. Every private call is looked up at run time and
-  reported by `ssg doctor`, so a macOS release that removes one degrades a
-  feature instead of breaking ssg.
+  need no scripting addition. Private calls are resolved at run time.
+  `ssg doctor` reports Space lookup and front-process availability.
 - **macOS owns Spaces.** ssg does not create, switch or move windows between
   Spaces; the system shortcuts ("Switch to Desktop N") do that. yabai 7.1.19+
   shows SIP-on Space control is possible through synthesized gestures and
   bridged SkyLight calls, but it is undocumented and has open bugs, so ssg
   leaves it out. If it is ever added, it will be an optional capability that
   doctor reports.
-- **Headless.** No menu bar item, windows or settings UI. Configuration is a
-  Lua file. Control is a CLI and a JSON-RPC socket that scripts and agents use
-  as readily as people do.
-- **One native binary.** C++23. The only Objective-C++ is
-  `src/platform/workspace.mm`, for NSWorkspace; everything else uses C APIs
-  (CoreGraphics, Accessibility, CoreFoundation, libdispatch).
+- **One configuration.** A Lua file, a CLI and a JSON-RPC socket share the
+  same commands. The optional status menu calls the same Lua layout
+  functions and shows a read-only inspector. It never rewrites the file.
+  A slow Lua callback leaves pause and reload available after 100 ms.
+  `--no-menu` and `--listen-only` omit the menu.
+- **One native binary.** The core is C++23. Objective-C++ under
+  `src/platform/` connects AppKit, NSWorkspace, window observations, setup,
+  menu and outlines. The Swift settings demo runs separately on sample data.
 - **Layers, not workspaces (planned).** Within a Space, windows will be grouped
   into layers, each a full-screen arrangement with its own layout, so Notion and
   Calendar can tile on one layer while other apps stack on another. Switching
@@ -53,12 +54,20 @@ socket ─▶ │ IPC server   │ ───────────▶ │     
   Linux.
 - **The daemon performs effects** (`src/daemon/daemon.cpp`). The results come back as
   events, so every decision stays in the reducer and can be tested.
-- **Timeouts are deadlines.** A step that may not finish starts a deadline; a
-  `DeadlineFired` event resolves it. ssg never polls. Idle, it does no work at
-  all.
-- **The key path does no work.** The tap thread checks a key against the bound
-  chords, swallows it if bound, and queues a `KeyDown`. Lua, JSON and IPC never
-  run on it. If macOS disables the tap as slow, ssg re-enables it and logs that.
+- **Timeouts are deadlines.** A step that may not finish starts a deadline.
+  A `DeadlineFired` event resolves it.
+- **The tap thread checks bound chords** and queues `KeyDown`. Lua, JSON,
+  AX and IPC never run on it. A disabled tap tries to re-enable immediately.
+  Its run loop checks liveness once per second because removing a Mach
+  source can leave a sleeping loop intact. Failure starts one retry timer
+  with exponential backoff from 500 ms to 30 seconds. Tap replacements
+  retain the current bindings and reject events from older listeners.
+- **Pause keeps observations live.** The reducer cancels pending requests,
+  clears interrupted gestures and skips keys and hooks. The tap gets an
+  empty chord list. A session counter invalidates queued Lua results, and
+  AX workers check their layout revision before writing. On resume, the
+  tiler compares window lifetimes with those seen at pause, including
+  offscreen windows. Reused native numbers cannot inherit old placements.
 - **IPC parses off the main thread.** The socket thread reads and parses
   requests and answers malformed ones itself. It drops a client that stops
   reading.
@@ -117,8 +126,25 @@ Measured on macOS 27 (M-series, December 2026):
   never query macOS.
 - **The cache is checked against macOS.** A notification can be lost (an app
   busy when it changed, the Mac asleep), so every app is listed again each
-  60 s and when the Mac wakes. A listing replaces what ssg knew of that app's
-  windows, so a lost notification lasts until the next one.
+  60 s and when the Mac wakes. New windows are admitted immediately. A
+  missing window remains in the inventory until two reliable misses at least
+  100 ms apart. If WindowServer still sees the window without a single
+  assigned Space, ssg allows one second for a full-screen transition.
+  On exit, a resize with no destination Space triggers an app listing
+  before ssg changes the window's layout membership.
+  A partial read needs independent WindowServer evidence
+  for that ID. A conflicting claim by another app prompts a fresh listing
+  when the previous owner releases the ID.
+  A known inactive Space moves the window to the off-screen inventory.
+  Native ID reuse starts a new generation. Both queued effects and Lua
+  commands carry the generation observed when they were issued.
+- **Space transitions block writes.** Display and Space notifications
+  invalidate queued work. Before AX writes, app workers share a short-lived
+  check of display animation and known Mission Control overlays. The
+  animation lookup is optional and overlay detection is best effort.
+  After a quiet interval, stable screen samples reopen inventory reads.
+  SSG waits for refreshed listings or a 400 ms deadline before reconciling
+  layouts, including after a cancelled swipe. A user pause still wins.
 - **An app that quits stays gone.** NSWorkspace reports quits, but its
   notifications can arrive out of order: an activation handled after the
   quit once brought Messages back as a dead pid, so every summon of it tried
@@ -126,7 +152,7 @@ Measured on macOS 27 (M-series, December 2026):
   app's process for its exit through the kernel (a dispatch source), and
   checks that the process still lives when it starts following an app.
 - **Windows are plain data in the core.** `WindowsListed` replaces an app's
-  windows, `WindowUpdated` one window, `WindowFocused` an app's focused window.
+  confirmed inventory, `WindowUpdated` one window, `WindowFocused` an app's focused window.
   Events can arrive after the window closed or the app quit; the reducer
   ignores what it does not know. Each app's visible windows form one group.
   Each window has a unique id and one home, including windows on other
@@ -152,6 +178,13 @@ Measured on macOS 27 (M-series, December 2026):
     if it differs (it is the slow call) and position only if it differs.
     Size goes first, so a growing window does not stick out past the screen,
     and once more after the move if the app clamped it.
+  - **Remember identical outcomes.** After two matching adjusted frames or
+    refusals, the same request against the same observation can be answered
+    from the cache for 30 seconds. A repeated increase of more than 16 points
+    with an aligned edge on each axis can teach a minimum dimension. Small
+    grid snaps do not count. This learned minimum outlives the 30-second
+    cache until contradicted by a smaller observation or invalidated by a
+    change of lifetime or screen topology.
   - **The latest target wins.** A new target for a window replaces the one
     in flight: the old request is answered `superseded`, and its queued set
     is dropped unrun. A request for the target already in flight joins it.
@@ -196,15 +229,18 @@ Measured on macOS 27 (M-series, December 2026):
 - **More hooks.** `window.closed` gets the window as last seen, with its
   home and its app's bundle id and hidden state: the reducer captures them
   before it forgets the window, and before it forgets the app when the app
-  quit. The hooks one event runs share one copy of the world, so an app
-  quitting with many windows copies the store once, not once per window; `window.state` fires when a window is
+  quit. All hooks for one event share a single snapshot. `window.state` fires when a window is
   minimized or restored, enters or leaves full screen, moves to another
   Desktop, or its app hides or shows (NSWorkspace hide and unhide).
 - **`store.set` keeps strings across reloads.** A reload starts a fresh Lua
   state, so Lua that must remember things, such as each Desktop's layout,
   saves a string under a key and reads it with `ssg.store(key)`. The store
   holds at most 64 keys of 256 KiB, lives in the reducer's state, and ends
-  with the daemon.
+  with the daemon. Each snapshot keeps a reference to the store as it was
+  when the event arrived. A write copies the small key index and replaces
+  only the changed value. Unchanged strings are shared even if the queue
+  fills all 16 slots. The spare snapshot buffer releases its store reference
+  when the last callback finishes.
   - Measured filling new windows with the example config: Finder and
     Messages filled before the first 10 ms poll saw them, Helium in 20 ms,
     a reopened Spotify in 54 ms, and none moved itself back afterwards.
@@ -219,6 +255,16 @@ Measured on macOS 27 (M-series, December 2026):
     sets its frame, or with no button down (the app moved itself, or a key
     did), is not, and neither is one that moves after a click, such as the
     zoom button.
+  - **Preview a swap.** After a confirmed translation, Lua projects the
+    source and candidate tiles once using the same hit order as release.
+    Pointer samples coalesce on the way to the main queue, which hit-tests
+    those rectangles and reuses the click-through outline. One bounds check
+    covers apps that defer their AX move notification until release.
+    Hit rectangles and landing frames can differ. Scroll keeps the visible
+    column positions fixed, and Split accounts for a moved divider when
+    swapping windows with different minimum sizes. Those trial layouts
+    stop at 64 workspace members. Above that limit SSG skips a constrained
+    preview. Discarding a preview never changes placement or history.
   - **At the release, at once,** the hook runs once for each window dragged
     away from home, as yabai does: no timer. An app reports a move after it
     makes it, so a quick flick can be reported after the release; a move
@@ -240,7 +286,34 @@ Measured on macOS 27 (M-series, December 2026):
   - **bsp** splits a tile along its long side for each new window: the
     focused window's, if ssg still sees the previous window focused when the
     new one appears, else the largest.
+  - **Groups** let a BSP leaf hold several windows across apps. Cycling a
+    group issues just a focus request. Subtree minima constrain the cut.
+    An infeasible branch shares its bounds until the split fits again.
+  - **scroll** advances the visible strip by a discrete column. Overflow
+    shares edge frames. All windows stay on the Desktop.
   - **float**, per window or per app, keeps a window out of its layout.
+
+  A display UUID and Space identify a layout. Ambiguous or absent UUIDs
+  fall back to the numeric display ID. The first usable screen sample can
+  publish immediately. Changes need two matching samples, with 50 ms
+  rechecks bounded to eight attempts. After that, SSG reopens inventory
+  reads and retries unavailable geometry with a backoff capped at two
+  seconds. Writes stay gated until the display is stable. Any visible
+  outline hides when the transition begins. The main thread accepts the
+  final screen snapshot in the same turn as reopening the layout gate.
+  Hooks delayed during refresh see the settled snapshot, and only windows
+  with the same generation receive their pending callbacks.
+
+  One reducer event shares one immutable snapshot across its Lua calls.
+  When the same hook handles several windows, the built-in BSP hooks can
+  arrange each affected workspace once and save once. A second hook or
+  replacement layout keeps the ordinary call order. Bounded undo and redo
+  keep layout structure, frames and window generations in the Lua session.
+  Consecutive edits can share the same window order and generation map.
+  A split adjustment stores the changed entries against a complete tree,
+  so replay never has to walk earlier edits. Replay copies the order and
+  tab lists before changing them, skips closed windows and refuses
+  incompatible geometry or new lifetimes.
 
   The module owns the hooks. A window joins a layout when it opens, leaves
   when it closes, is minimized, goes full screen or hides, and moves between
@@ -255,11 +328,12 @@ Measured on macOS 27 (M-series, December 2026):
   answer logs its failure code and message (ids, never titles); a superseded
   request is not a failure.
 - **Focusing a window** raises it within its app (`AXRaise`, `AXMain`), and
-  once the raise lands, summons the app without launching it. A raise the
-  app refuses, or that takes longer than 1.5 s, fails the request. A newer
-  `window.focus` or summon supersedes it: intents resolve in the order you
-  gave them, not the order apps answer. The summon brings forward the
-  process that owns the window, not another running copy of the same app.
+  once the raise lands, activates its owning process if needed. The raise
+  has a 1.5 s deadline. Once the owner is frontmost the reducer requests a
+  fresh focused-window read and waits up to 1.1 s for the exact target.
+  A mismatched readback schedules a bounded recheck inside that deadline.
+  A newer focus or summon supersedes this intent. A late observation from
+  an old sequence or window lifetime cannot settle the replacement.
 - **Against yabai,** on the same floating TextEdit window, timing the whole
   command from the shell (December 2026, 30 runs): move p50 5.7 ms (yabai
   10.0); move and resize p50 8.2 ms (yabai 16.4, two commands). Both make
@@ -309,6 +383,16 @@ summon ─────┼── running ──▶ Activating ──(150 ms)─�
   would lose its grant on every update. Releases therefore hold
   `libexec/ssg.app`, and `bin/ssg` links into it. macOS attributes the process
   to the bundle even when launchd starts it through that link.
+- **One setup window.** The launchd service owns the window and requests
+  access on a click. The CLI and installer never independently open Settings.
+  While visible, the panel rechecks trust in case the system notification
+  comes early. Once granted, window observers and shortcuts start in place.
+  On revocation, SSG discards window data, dismisses the inspector and
+  completes pending window operations with an error. The first listing for
+  each running app after a new grant seeds the inventory silently.
+  The development installer uses the same bundle layout, Hardened Runtime
+  and Apple Events entitlement. It checks the previous signing requirement
+  before replacing a signed app.
 - **One certificate, for good.** The grant also records the code requirement of
   the build it was given to: `dev.ssg` signed by the certificate in
   `packaging/certificate.pem`. Checked on macOS 27: a second build at another
@@ -344,18 +428,60 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
   next event. Only the resulting string goes to the socket thread. Traces
   count it as a `Reply`.
 
+### Checked plans and streams
+
+`apply` accepts one ordered list of frames and an optional focus. The
+revision is a JSON-safe content fingerprint computed from window lifetime,
+geometry, limits, visibility and screen topology. Title and recency changes
+leave it alone. A generation addresses one lifetime. Both guards are
+optional for immediate requests and filled from a Lua callback’s snapshot.
+
+Validation of the complete plan precedes dispatch in the same reducer step.
+No other request can interleave the checks and the emitted effects. The
+individual app queues still complete independently. Each client plan
+collects results into ordered reply slots. The final slot releases the
+report, including adjustments, refusals, timeouts and superseded requests.
+No rollback is attempted. At most 64 client plans can wait concurrently.
+`sync` observes the state at its position in the reducer queue. Use the
+plan reply for completion of the corresponding platform operations.
+
+A `subscribe` request registers and snapshots in the same main-queue turn.
+For a scoped read, `snapshot_only=true` returns just that projection without
+creating a listener.
+The result has sequence zero. Subsequent `event` notifications are numbered
+per connection. Window deltas carry changed rows, removed IDs and order
+when needed. Focus, app and screen updates replace those projections.
+Subscribers share projection work. Queued output is bounded to 4 MiB per
+client and 32 MiB across clients. When the shared limit is reached,
+SSG disconnects the reader with the largest backlog first. A disconnected
+reader can reconnect for a fresh baseline. With no listeners, publishing returns
+without building a projection. Lua layout explanations run on the Lua
+queue using the same window snapshot as the native part of the report.
+The daemon resolves `explain` with `{"focused":true}` on the main queue,
+including for windows excluded from focus outlines. `pause`, `resume`
+and `toggle` return `{"paused":true}` or `{"paused":false}`. Both
+`state` and `doctor` include that flag. A paused daemon rejects
+window-changing commands with `paused` and still accepts dry runs.
+
 ## Testing
 
 - Unit tests cover chord parsing, the reducer (each summon path, deadlines,
   supersession, reload, Lua bindings), the protocol, the Lua runtime (bound
   functions, errors, time limits, reloads) and the socket.
+- On macOS, `ssg_daemon_tests` links the production daemon against a
+  simulated desktop. It exercises the main queue, Lua, menu actions, drag
+  preview, pause and resume, Space changes and shortcut recovery without
+  moving any real windows or requesting Accessibility.
 - **Invariants are code.** The daemon and replay run `InvariantChecker`
   after every event. It checks app recency, unique ownership, grouping,
-  homes, pending operations and queue limits. It reuses lookups only when
-  every app id, window id and owner, and home id matches in order and no
-  windows are off screen. Focus and pending work are always checked afresh.
-  A sorted check handles large states, diagnoses failures and independently
-  verifies the fast path in debug and fuzz builds. `violation(state)` runs
+  homes, pending operations and queue limits. The lookup tables grow with
+  the desktop. Reuse requires the same set of apps, the same window IDs
+  and owners in order (including off-screen windows), and the same home
+  keys. A changed focus map or rebuilt index prompts a fresh ownership
+  check. Each pending frame carries a window position as a hint. The
+  reducer verifies the ID there and searches by ID if the list has moved.
+  A sorted check diagnoses failures and independently verifies the fast
+  path in debug and fuzz builds. `violation(state)` runs
   a single check without any prior state. The daemon logs a broken invariant
   once with the event that broke it and stops a debug build.
 - A property test runs 300 random sequences of launches, quits, activations,
@@ -397,18 +523,74 @@ Newline-delimited JSON-RPC 2.0 on `~/Library/Application Support/ssg/ssg.sock`
   printable ASCII excerpt, ids are re-encoded, and strings are escaped, so every
   reply is valid UTF-8 JSON whatever the request held.
 
-## Roadmap
+### Cost of the layout and automation changes
 
-v0.1 replaces a yabai + skhd setup for app switching and window placement:
-summon, previous-app, window focus and frames, keys bound to Lua functions
-(snapping is written in Lua, in examples/init.lua), a live view of windows
-and screens, bench and doctor. Next, in order:
+Measured on Apple silicon with Apple Clang 21, release builds, December
+2026. Each number is the median of three alternating runs of the
+[synthetic benchmark](../bench/benchmark.cpp). Each run takes the median
+of nine warmed batches. Times are microseconds per operation and exclude
+sockets and macOS Accessibility. The baseline is commit `3a8805b`.
 
-- **Setups as scripts.** A Lua function that arranges a task, such as a reader
-  on the left and notes on the right, bound to a key or run from the CLI.
-- **An agent skill.** A skill file, like Rex's, that teaches agents ssg's CLI
-  and `--json` output.
-- **More layouts.** bsp and stack ship in `ssg.tile`; next are
-  stacks across apps (tabs), and a preview while you drag.
-- **The rest of the agent surface.** An event stream with snapshot and diffs,
-  `apply --plan`, and an MCP server.
+| Workload | Baseline (µs) | Initial layout and automation changes (µs) |
+|---|---:|---:|
+| Reducer event, 36 windows | 0.068 | 0.074 |
+| Reducer event, 400 windows | 0.392 | 0.402 |
+| App listing | 0.314 | 0.395 |
+| State reply, 64 windows | 4.68 | 7.75 |
+| JSON-RPC round trip | 0.363 | 0.379 |
+| Lua mark or jump | 0.672 | 0.742 |
+| Tiling key, 12 windows | 15.18 | 21.34 |
+| Replayed event | 0.149 | 0.167 |
+| Checked 32-window plan and simulated readbacks | — | 9.24 |
+| BSP burst opening and closing 32 windows | — | 253.33 |
+
+The state payload grew by about 69% with lifetime, eligibility, home,
+constraint and revision data. Use a scoped snapshot for window automation.
+The tiling workload now records undo history by default. Set `history = 0`
+to disable it. The burst checks command counts so an extra layout pass
+fails the benchmark even when machine load makes timings noisy.
+
+### Optimizing the same layouts
+
+These are medians of seven alternating release runs on the same Mac.
+Both builds used the same fixtures, with matching command, effect and
+reply byte counts. The baseline here is the working tree with the layout
+and automation changes above, immediately before the optimization pass.
+The [benchmark instructions](../README.md#measuring-performance) cover
+both the normal and `--scale` runs.
+
+| Workload | Before | After |
+|---|---:|---:|
+| Event, 36 windows | 71.81 ns | 55.81 ns |
+| Event, 400 windows | 393.53 ns | 251.57 ns |
+| Event, 1,024 windows | 9.22 µs | 0.72 µs |
+| App listing | 387 ns | 395 ns |
+| State reply | 7.58 µs | 7.73 µs |
+| JSON-RPC round trip | 359 ns | 347 ns |
+| Lua mark or jump | 737 ns | 631 ns |
+| Tiling key | 21.11 µs | 20.98 µs |
+| Replayed event | 164 ns | 145 ns |
+| 32-frame plan, 32 windows | 9.89 µs | 7.05 µs |
+| 256-frame plan, 256 windows | 505 µs | 225 µs |
+| 256-frame plan, 1,024 windows | 3.14 ms | 0.48 ms |
+| BSP burst | 248 µs | 247 µs |
+| Capture and release 16 queued snapshots | 67.18 µs | 5.31 µs |
+| Saved string data, same queue | 4.25 MiB | 0.25 MiB |
+| Extra Lua heap for 32 split edits, 128 windows | 450.25 KiB | 28.73 KiB |
+| Peak resident memory of the normal benchmark | 7.50 MiB | 7.20 MiB |
+| Peak resident memory of the scale benchmark | 14.28 MiB | 6.53 MiB |
+
+The large event gain comes from avoiding a full sort on every event
+above 512 windows. Snapshot sharing helps most when callbacks queue up
+and the saved strings stay the same. Each changed value still occupies
+space until readers of the old version finish. The process measurements
+use `/usr/bin/time -l` and include the benchmark itself. None of these
+timings measures how long an app takes to move its own windows.
+
+## Scope
+
+[Checked setups](../examples/reading.lua), groups, layout history and
+discrete scrolling use ordinary window frames and focus. The
+[agent skill](../skills/ssg/SKILL.md) and the stdio MCP server use the
+same local daemon as the CLI. Continuous animated scrolling and virtual
+desktops remain outside these layouts.

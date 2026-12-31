@@ -25,6 +25,7 @@ using namespace ssg;
 }
 
 struct Run {
+  explicit Run(FuzzedDataProvider& input) : in(input) {}
   FuzzedDataProvider& in;
   State state;
   Time now{0};
@@ -83,7 +84,17 @@ struct Run {
     return kApps[in.ConsumeIntegralInRange(0, 3)];
   }
   Command command() {
-    switch (in.ConsumeIntegralInRange(0, 10)) {
+    switch (in.ConsumeIntegralInRange(0, 13)) {
+      case 13: return Toggle{};
+      case 12: return Resume{};
+      case 11: return Pause{};
+      case 10: {
+        Apply plan{{{id(), 1, 1, 300, 200}}};
+        if (in.ConsumeBool()) plan.frames.push_back({id(), 301, 1, 300, 200});
+        if (in.ConsumeBool()) plan.focus = WindowFocus{id()};
+        plan.dry_run = in.ConsumeBool();
+        return plan;
+      }
       case 9: return StoreSet{std::to_string(in.ConsumeIntegralInRange(0, 80)), in.ConsumeBool() ? "" : "v"};
       case 0: return Summon{app(), "", in.ConsumeBool()};
       case 1: return FocusPrevious{};
@@ -102,7 +113,14 @@ struct Run {
 
   void step(int& next_request) {
     now += std::chrono::milliseconds(in.ConsumeIntegralInRange(0, 300));
-    switch (in.ConsumeIntegralInRange(0, 14)) {
+    switch (in.ConsumeIntegralInRange(0, 15)) {
+      case 15: {
+        auto caps = state.caps;
+        caps.accessibility = in.ConsumeBool();
+        caps.event_tap = caps.accessibility && in.ConsumeBool();
+        apply(CapabilitiesChanged{caps, now});
+        break;
+      }
       case 13: apply(AppHidden{pid(), in.ConsumeBool(), now}); break;
       case 0: apply(AppLaunched{{in.ConsumeIntegralInRange<Pid>(100, 108), {app(), ""}}, now}); break;
       case 1: apply(AppTerminated{pid(), now}); break;
@@ -172,6 +190,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   FuzzedDataProvider in(data, size);
   Run run{in};
   Capabilities caps;
+  caps.accessibility = true;
   caps.skylight_front = in.ConsumeBool();
   std::vector<RunningApp> apps(in.ConsumeIntegralInRange(0, 3));
   for (std::size_t i = 0; i < apps.size(); ++i) apps[i] = {static_cast<Pid>(100 + i), {run.app(), ""}};
@@ -192,7 +211,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (n != 1) fail("request " + request + " answered " + std::to_string(n) + " times");
   }
   // (dragged is not pending work: it lists windows already handled this drag.)
-  if (run.state.summon || !run.state.waits.empty() || !run.state.framing.empty() || run.state.focusing) {
+  if (!run.state.plans.empty() || run.state.summon || !run.state.waits.empty() || !run.state.framing.empty() ||
+      run.state.focusing) {
     fail("something is still pending after every deadline fired");
   }
   return 0;

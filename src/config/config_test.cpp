@@ -33,6 +33,40 @@ struct TempConfig {
 
 }  // namespace
 
+TEST_CASE("a focus highlight is opt-in and reloads with the config") {
+  config::Runtime lua;
+  auto initial = TempConfig("").load(lua);
+  REQUIRE(initial);
+  CHECK_FALSE(initial->highlight);
+  auto enabled = TempConfig("ssg.highlight(true)").load(lua);
+  REQUIRE(enabled);
+  REQUIRE(enabled->highlight);
+  CHECK(*enabled->highlight == HighlightStyle{0xffffff, 2, 12});
+  auto custom = TempConfig(R"(ssg.highlight { color = "#12aB0f", width = 1.5, radius = 0 })").load(lua);
+  REQUIRE(custom);
+  CHECK(custom->highlight == HighlightStyle{0x12ab0f, 1.5, 0});
+  auto reset = TempConfig("ssg.highlight { width = 3 }").load(lua);
+  REQUIRE(reset);
+  CHECK(reset->highlight == HighlightStyle{0xffffff, 3, 12});
+  auto disabled = TempConfig("ssg.highlight(true); ssg.highlight(false)").load(lua);
+  REQUIRE(disabled);
+  CHECK_FALSE(disabled->highlight);
+  auto omitted = TempConfig("").load(lua);
+  REQUIRE(omitted);
+  CHECK_FALSE(omitted->highlight);
+}
+
+TEST_CASE("a malformed highlight fails config validation") {
+  for (const char* arg : {"", "nil", "true, false", "42", "{ 1 }", "{ colour = 'white' }", "{ width = 0 }",
+                          "{ width = '2' }", "{ radius = -1 }", "{ radius = 0/0 }", "{ width = math.huge }",
+                          "{ color = '#abc' }", "{ color = '#12345g' }", "{ color = 'ffffff0' }"}) {
+    CAPTURE(arg);
+    auto result = TempConfig(std::format("ssg.highlight({})", arg)).load();
+    REQUIRE_FALSE(result);
+    CHECK(result.error().contains("ssg.highlight"));
+  }
+}
+
 TEST_CASE("a config binds keys to commands") {
   TempConfig cfg(R"(
 local apps = { f = "net.imput.helium", o = "md.obsidian" }
@@ -146,7 +180,7 @@ ssg.bind("alt-f", function() for i = 1, 300 do ssg.summon("a.one") end end)
   CHECK(error_of("alt-l").find("ran longer than 50 ms") != std::string::npos);
   CHECK(error_of("alt-b").find("only while the config loads") != std::string::npos);
   CHECK(error_of("alt-s").find("needs a bundle id") != std::string::npos);
-  CHECK(error_of("alt-f").find("at most 256 commands") != std::string::npos);
+  CHECK(error_of("alt-f").find("at most 258 commands") != std::string::npos);
   // Still usable after all that.
   CHECK(lua.call(function_for(bindings->bindings, "alt-e"), kWorld).error().find("boom") != std::string::npos);
 }
@@ -421,4 +455,250 @@ TEST_CASE("a config loads from a non-seekable FIFO") {
   std::filesystem::remove(fifo);
   REQUIRE_MESSAGE(loaded, loaded.error());
   REQUIRE(loaded->bindings.size() == 1);
+}
+
+TEST_CASE("Lua plans capture revision and pin every target to its window lifetime") {
+  TempConfig cfg(R"(
+ssg.bind("alt-p", function()
+  local w = assert(ssg.focused())
+  assert(w.generation == 72 and w.subrole == "AXStandardWindow")
+  assert(w.min_w == 122 and w.max_h == 777 and ssg.screens()[1].uuid == "unique")
+  local plan = ssg.plan()
+  plan:frame(w, {x=1,y=2,w=500,h=300}):focus(w.id):apply()
+  ssg.run("window.focus", {id=w.id})
+  ssg.run("window.frame", {id=w.id,x=1,y=2,w=500,h=300})
+end)
+ssg.bind("alt-k", function() ssg.run("window.focus", {id=999}) end)
+)");
+  config::Runtime runtime;
+  auto world = kWorld;
+  world.screens = {{1, "external", {0, 0, 1000, 800}, {0, 0, 1000, 800}, 5, "unique"}};
+  world.windows = {{9, 10, "one", {5, 4, 400, 300}, true, false, false, 5, 72, 122, 0, 0, 777, "AXStandardWindow"}};
+  world.focused[10] = 9;
+  auto config = cfg.load(runtime, world);
+  REQUIRE(config);
+  auto commands = runtime.call(function_for(config->bindings, "alt-p"), world);
+  REQUIRE_MESSAGE(commands, commands.error());
+  REQUIRE(commands->size() == 3);
+  auto& plan = std::get<Apply>(commands->at(0));
+  CHECK(plan.revision != 0);
+  REQUIRE(plan.frames.size() == 1);
+  CHECK(plan.frames.front().generation == 72);
+  REQUIRE(plan.focus);
+  CHECK(plan.focus->generation == 72);
+  CHECK(std::get<WindowFocus>(commands->at(1)).generation == 72);
+  CHECK(std::get<WindowFrame>(commands->at(2)).generation == 72);
+  CHECK_FALSE(runtime.call(function_for(config->bindings, "alt-k"), world));
+  CHECK(runtime.explain(9, world).value() == "null");
+}
+
+TEST_CASE("only one hook per event can share a layout batch") {
+  std::vector<Effect> effects{CallLua{{1, 2}, 4}, CallLua{{1, 2}, 5}, StartDeadline{}};
+  CHECK(config::batch_size(effects) == 2);
+  effects.emplace_back(CallLua{{1, 3}, 5});
+  CHECK(config::batch_size(effects) == 0);
+  effects.resize(1);
+  CHECK(config::batch_size(effects) == 0);
+}
+
+TEST_CASE("the runtime explains the active tiler without issuing commands") {
+  TempConfig cfg(R"(
+local tile = require("ssg.tile")
+tile.setup { layout="bsp",rules={{app="a.one",mode="ignore"}} }
+)");
+  auto world = kWorld;
+  world.windows = {{9, 10, "notes", {0, 0, 100, 200}}};
+  world.screens = {{1, "main", {0, 0, 1000, 800}, {0, 0, 1000, 800}}};
+  config::Runtime runtime;
+  REQUIRE(cfg.load(runtime, world));
+  for (int i = 0; i < 25; ++i) {
+    auto explanation = runtime.explain(9, world);
+    REQUIRE_MESSAGE(explanation, explanation.error());
+    CHECK(explanation->contains(R"("mode":"ignore")"));
+  }
+}
+
+TEST_CASE("the reading setup resolves live app windows on each key press") {
+  auto dir = std::filesystem::path(SSG_EXAMPLE_CONFIG).parent_path();
+  TempConfig cfg(std::format(R"(package.path = [[{}/?.lua]]
+ssg.bind("alt-r", (require("reading"))))",
+                             dir.string()));
+  config::Runtime runtime;
+  config::World world;
+  world.screens = {{1, "main", {0, 0, 1000, 640}, {0, 40, 1000, 600}, 1}};
+  world.apps = {{10, {"com.apple.Preview", ""}}, {20, {"com.apple.Notes", ""}}};
+  world.windows = {{4, 10, "", {0, 40, 300, 300}, true, false, false, 1, 33},
+                   {9, 20, "", {0, 40, 300, 300}, true, false, false, 1, 44}};
+  auto loaded = cfg.load(runtime, world);
+  REQUIRE_MESSAGE(loaded, loaded.error());
+  auto key = function_for(loaded->bindings, "alt-r");
+  auto commands = runtime.call(key, world);
+  REQUIRE_MESSAGE(commands, commands.error());
+  REQUIRE(commands->size() == 1);
+  auto& plan = std::get<Apply>(commands->front());
+  REQUIRE(plan.frames.size() == 2);
+  CHECK(plan.frames.front().w == 600);
+  CHECK(plan.frames.back().x == 600);
+  REQUIRE(plan.focus);
+  CHECK(plan.focus->generation == 44);
+  world.windows.pop_back();
+  CHECK(runtime.call(key, world).value().empty());
+}
+
+TEST_CASE("native Lua plans support empty frame lists and reject stale rows and extra fields") {
+  TempConfig cfg(R"(
+ssg.bind("alt-a", function() ssg.run("apply", { frames = {}, focus = {id = 4, generation = 42} }) end)
+ssg.bind("alt-b", function() ssg.run("window.frame", {id=4, generation=11, w=50,h=60}) end)
+ssg.bind("alt-c", function() ssg.run("apply", { frames = {{id=4, generation=42, w=50,h=60,bad=true}} }) end)
+ssg.bind("alt-d", function() ssg.run("apply", { frames = {{id=4, generation=11, w=50,h=60}} }) end)
+ssg.bind("alt-e", function() ssg.run("apply", { frames = {{id=4, generation=42, w=50,h=60}},dry_run=true }) end)
+)");
+  config::Runtime runtime;
+  auto world = kWorld;
+  world.windows = {{4, 10, "", {0, 0, 500, 600}, true, false, false, 1, 42}};
+  auto config = cfg.load(runtime, world);
+  REQUIRE(config);
+  auto run = [&](std::string_view key) { return runtime.call(function_for(config->bindings, key), world); };
+  auto focused = run("alt-a");
+  REQUIRE_MESSAGE(focused, focused.error());
+  REQUIRE(focused->size() == 1);
+  const auto& plan = std::get<Apply>(focused->front());
+  CHECK(plan.frames.empty());
+  REQUIRE(plan.focus);
+  CHECK(plan.focus->generation == 42);
+  CHECK_FALSE(run("alt-b"));
+  CHECK_FALSE(run("alt-c"));
+  CHECK_FALSE(run("alt-d"));
+  auto preview = run("alt-e");
+  REQUIRE(preview);
+  CHECK(std::get<Apply>(preview->front()).dry_run);
+}
+
+TEST_CASE("tile projections and actions are unavailable without setup or an active screen") {
+  config::Runtime runtime;
+  auto world = kWorld;
+  world.screens = {{1, "display", {0, 0, 900, 700}, {0, 30, 900, 670}}};
+  CHECK_FALSE(runtime.tile_status(world).value());
+  CHECK(runtime.drop_zones(1, world).value().empty());
+  CHECK_FALSE(runtime.tile_action("bsp", world));
+  REQUIRE(TempConfig("require('ssg.tile')").load(runtime, world));
+  CHECK_FALSE(runtime.tile_status(world).value());
+  CHECK_FALSE(runtime.tile_action("stack", world));
+  CHECK_FALSE(TempConfig("require('ssg.tile').setup{drag_preview='false'}").load(runtime, world));
+  REQUIRE(TempConfig("require('ssg.tile').setup()").load(runtime, world));
+  CHECK_FALSE(runtime.tile_action("arbitrary", world));
+  world.screens.clear();
+  CHECK_FALSE(runtime.tile_status(world).value());
+  CHECK_FALSE(runtime.tile_action("stack", world));
+}
+
+TEST_CASE("tile projection calls cannot issue commands or return invalid native geometry") {
+  TempConfig cfg(R"(
+local tile = require("ssg.tile").setup()
+tile._status = function() ssg.run("focus.previous") end
+tile._drop_zones = function(id) return { id, 0, 0, 400, 200, 0, 0/0, 400, 200 } end
+ssg.bind("alt-q", function() ssg.run("focus.previous") end)
+)");
+  auto world = kWorld;
+  world.windows = {{9, 10, "notes", {0, 0, 400, 200}}};
+  config::Runtime runtime;
+  auto config = cfg.load(runtime, world);
+  REQUIRE(config);
+  for (int i = 0; i < 10; ++i) {
+    CHECK_FALSE(runtime.tile_status(world));
+    CHECK_FALSE(runtime.drop_zones(9, world));
+  }
+  auto out = runtime.call(function_for(config->bindings, "alt-q"), world);
+  REQUIRE(out);
+  CHECK(out->size() == 1);
+}
+
+TEST_CASE("the pause baseline precedes the first load and survives a transient lack of displays") {
+  config::Runtime runtime;
+  State state;
+  state.apps = kWorld.apps;
+  state.front = 10;
+  state.windows = {{9, 10, "original", {10, 10, 400, 300}, true, false, false, 0, 33}};
+  state.elsewhere[11] = Window{11, 10, "elsewhere", {0, 0, 100, 100}, true, false, false, 5, 37};
+  config::World world;
+  world.read_for_reconcile(state);
+  REQUIRE(world.elsewhere.size() == 1);
+  CHECK(config::lifetimes(state) == config::lifetimes(world));
+  CHECK(world.elsewhere.front().second == 37);
+  const auto before = config::lifetimes(world);
+  REQUIRE(TempConfig("require('ssg.tile').setup()").load(runtime, world));
+  state.windows.push_back({12, 10, "new", {10, 20, 100, 100}, true, false, false, 0, 42});
+  world.read_for_reconcile(state);
+  CHECK(runtime.reconcile(world, &before).value().empty());
+  state.screens = {{1, "display", {0, 0, 900, 700}, {0, 30, 900, 670}}};
+  world.read_for_reconcile(state);
+  auto commands = runtime.reconcile(world, &before);
+  REQUIRE_MESSAGE(commands, commands.error());
+  REQUIRE(commands->size() == 2);
+  const auto& frame = std::get<WindowFrame>(commands->front());
+  CHECK(frame.id == 12);
+  CHECK(frame.generation == 42);
+  world.read(state);
+  CHECK(world.elsewhere.empty());
+}
+
+TEST_CASE("the pause baseline survives missing or failed tilers until reconciliation succeeds") {
+  config::Runtime runtime;
+  auto world = kWorld;
+  world.screens = {{1, "display", {0, 0, 900, 700}, {0, 30, 900, 670}}};
+  world.windows = {{1, 10, "untouched", {100, 100, 200, 200}, true, false, false, 0, 1}};
+  const auto before = config::lifetimes(world);
+  world.windows.push_back({2, 10, "new", {100, 100, 400, 300}, true, false, false, 0, 2});
+  SUBCASE("before load") {
+    CHECK(runtime.reconcile(world, &before).value().empty());
+  }
+  SUBCASE("no module loaded") {
+    REQUIRE(TempConfig("").load(runtime, world));
+    CHECK(runtime.reconcile(world, &before).value().empty());
+  }
+  SUBCASE("module without setup") {
+    REQUIRE(TempConfig("require('ssg.tile')").load(runtime, world));
+    CHECK(runtime.reconcile(world, &before).value().empty());
+  }
+  SUBCASE("failed callback") {
+    REQUIRE(TempConfig("require('ssg.tile').setup()._reconcile = function() error('retry') end").load(runtime, world));
+    CHECK_FALSE(runtime.reconcile(world, &before));
+  }
+  REQUIRE(TempConfig("require('ssg.tile').setup()").load(runtime, world));
+  // The caller may also abandon the pause (e.g. on lost access). An
+  // unrelated switch or a new config must not inherit those entrants.
+  CHECK(runtime.reconcile(world).value().empty());
+  auto commands = runtime.reconcile(world, &before);
+  REQUIRE_MESSAGE(commands, commands.error());
+  REQUIRE(commands->size() == 2);
+  CHECK(std::get<WindowFrame>(commands->front()).id == 2);
+}
+
+TEST_CASE("keyable controls work as direct bindings and function commands, wait.front only answers clients") {
+  for (const auto method : {"pause", "resume", "toggle", "reload", "ping", "doctor"}) {
+    CAPTURE(method);
+    config::Runtime runtime;
+    TempConfig cfg(std::format("ssg.bind('alt-x','{0}')\nssg.bind('alt-y',function() ssg.run('{0}') end)", method));
+    auto loaded = cfg.load(runtime);
+    REQUIRE_MESSAGE(loaded, loaded.error());
+    CHECK(method_name(std::get<Command>(loaded->bindings.front().action)) == method);
+    auto commands = runtime.call(function_for(loaded->bindings, "alt-y"), kWorld);
+    REQUIRE(commands);
+    REQUIRE(commands->size() == 1);
+    CHECK(method_name(commands->front()) == method);
+  }
+  CHECK_FALSE(TempConfig("ssg.bind('alt-x','wait.front',{app='a.one'})").load());
+  config::Runtime runtime;
+  auto loaded = TempConfig("ssg.bind('alt-y',function() ssg.run('wait.front',{app='a.one'}) end)").load(runtime);
+  REQUIRE(loaded);
+  CHECK_FALSE(runtime.call(function_for(loaded->bindings, "alt-y"), kWorld));
+}
+
+TEST_CASE("all optional starter bindings can be enabled alongside the defaults") {
+  std::string starter(config::kStarterConfig);
+  for (auto pos = starter.find("-- ssg.bind("); pos != std::string::npos; pos = starter.find("-- ssg.bind(", pos)) {
+    starter.erase(pos, 3);
+  }
+  auto loaded = TempConfig(starter).load();
+  REQUIRE_MESSAGE(loaded, loaded.error());
 }

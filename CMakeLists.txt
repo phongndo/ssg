@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.29)
 # The oldest macOS ssg runs on. scripts/release.sh reads it, and the version
 # below, from here.
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "The oldest macOS to run on")
-project(ssg VERSION 0.1.1 LANGUAGES CXX)
+project(ssg VERSION 0.2.0 LANGUAGES CXX)
 # Lua's sources are .c files compiled as C++; CMake still wants C enabled to
 # know them.
 enable_language(C)
@@ -67,7 +67,8 @@ find_path(glaze_include glaze/glaze.hpp REQUIRED)
 add_library(ssg_glaze INTERFACE)
 target_include_directories(ssg_glaze SYSTEM INTERFACE ${glaze_include})
 
-# One test binary; each module adds its tests to it.
+# Modules share one suite. The macOS daemon also has a separate executable
+# so it can run against a simulated platform without linking native actions.
 if(SSG_TESTS)
   find_package(doctest REQUIRED)
   enable_testing()

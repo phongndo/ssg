@@ -9,7 +9,7 @@ namespace ssg {
 
 // Each reducer event shares one snapshot among its Lua callbacks. Jobs on
 // the serial queue own it until they finish; a stalled job limits how many
-// later events can retain copies of the windows and store.
+// later events can retain window copies and past store versions.
 class LuaSnapshots {
  public:
   static constexpr std::size_t capacity = 16;
@@ -30,6 +30,8 @@ class LuaSnapshots {
     // spare, never a whole queue's worth. Copy and free outside the lock.
     std::shared_ptr<config::World> world(buffer.release(), [pool = pool_](config::World* w) {
       std::unique_ptr<config::World> released(w);
+      // The spare can reuse window buffers, but should never pin old store values.
+      released->store = {};
       std::lock_guard lock(pool->mutex);
       --pool->active;
       if (!pool->spare) pool->spare = std::move(released);

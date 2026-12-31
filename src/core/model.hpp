@@ -20,6 +20,7 @@
 
 #include "core/flat_map.hpp"
 #include "core/keys.hpp"
+#include "core/store.hpp"
 
 namespace ssg {
 
@@ -69,6 +70,15 @@ struct Window {
   // The Desktop (Space) it is on: 0 if it is on none, on every one, or ssg
   // cannot tell (`ssg doctor` says whether it can).
   std::uint64_t space = 0;
+  // Native window numbers can be reused. A lifetime survives a Desktop
+  // switch and ends on confirmed removal. Zero is reserved for old traces.
+  std::uint64_t generation = 0;
+  // Size bounds in points. An unknown bound is zero.
+  double min_w = 0;
+  double min_h = 0;
+  double max_w = 0;
+  double max_h = 0;
+  std::string subrole = {};
 
   friend bool operator==(const Window&, const Window&) = default;
 };
@@ -79,6 +89,7 @@ struct Screen {
   Rect frame;               // the whole display
   Rect visible;             // without the menu bar and the Dock
   std::uint64_t space = 0;  // the Desktop it shows, 0 if unknown
+  std::string uuid = {};    // durable display identity when unambiguous
 
   friend bool operator==(const Screen&, const Screen&) = default;
 };
@@ -103,6 +114,7 @@ struct FocusPrevious {};
 // Focus a window: raise it and bring its app forward.
 struct WindowFocus {
   WindowId id = 0;
+  std::uint64_t generation = 0;  // zero accepts the currently visible lifetime
 };
 // Move and resize a window. Values are rounded to whole points; the app may
 // round further (Terminal snaps to its character grid), and its frame is the
@@ -113,6 +125,7 @@ struct WindowFrame {
   double y = 0;
   double w = 0;
   double h = 0;
+  std::uint64_t generation = 0;
 };
 // Reply once an app is in front, or after a timeout. For scripts and bench.
 struct WaitFront {
@@ -130,13 +143,35 @@ struct StoreSet {
   std::string value;
 };
 
+// A plan is validated against one snapshot before any effects are emitted.
+// Revision zero means "use the current layout". Generations guard individual IDs.
+inline constexpr std::size_t kMaxPlanFrames = 256;
+struct Apply {
+  std::vector<WindowFrame> frames = {};
+  std::optional<WindowFocus> focus = {};
+  std::uint64_t revision = 0;
+  bool dry_run = false;
+};
+struct Subscribe {
+  std::string channel = "all";
+  bool snapshot_only = false;
+};
+struct Sync {};
+struct Explain {
+  WindowId id = 0;
+  bool focused = false;
+};
+struct Pause {};
+struct Resume {};
+struct Toggle {};
+
 using Command = std::variant<Summon, FocusPrevious, WindowFocus, WindowFrame, WaitFront, Ping, QueryState, Reload,
-                             Doctor, StoreSet>;
+                             Doctor, StoreSet, Apply, Subscribe, Sync, Explain, Pause, Resume, Toggle>;
 
 // Each command's method name, in the variant's order.
 inline constexpr std::array<std::string_view, std::variant_size_v<Command>> kMethodNames = {
-    "summon", "focus.previous", "window.focus", "window.frame", "wait.front",
-    "ping",   "state",          "reload",       "doctor",       "store.set"};
+    "summon",    "focus.previous", "window.focus", "window.frame", "wait.front", "ping",  "state",  "reload", "doctor",
+    "store.set", "apply",          "subscribe",    "sync",         "explain",    "pause", "resume", "toggle"};
 
 inline constexpr std::size_t kMaxStoreKeys = 64;
 inline constexpr std::size_t kMaxStoreKey = 64;
@@ -199,7 +234,7 @@ inline constexpr std::string_view kScreenChanged = "screen.changed";
 
 struct Capabilities {
   bool accessibility = false;   // AXIsProcessTrusted
-  bool event_tap = false;       // the hotkey tap exists
+  bool event_tap = false;       // the keyboard listener is live
   bool secure_input = false;    // macOS is hiding key presses from taps
   bool skylight_front = false;  // the private fallback for bringing apps forward
   bool spaces = false;          // SkyLight says which Desktop each window is on
@@ -207,6 +242,11 @@ struct Capabilities {
   // The app whose privacy grants ssg runs under: ssg itself under launchd,
   // otherwise the terminal that started it.
   std::string permission_owner;
+  bool listen_only = false;
+
+  // A terminal child can be reparented to launchd while the terminal
+  // still owns its permissions. Don't ask for a grant on its behalf.
+  bool owns_permissions() const { return under_launchd && (permission_owner.empty() || permission_owner == "ssg"); }
 };
 
 struct ConfigStatus {
@@ -221,6 +261,9 @@ struct ReplyTo {
   std::uint64_t client = 0;
   std::string id;
 
+  // Only reducer-created destinations use these fields. Never read from IPC.
+  std::uint64_t plan = 0;
+  std::size_t row = 0;
   friend bool operator==(const ReplyTo&, const ReplyTo&) = default;
 };
 
@@ -254,14 +297,41 @@ struct PendingFrame {
   std::optional<ReplyTo> reply;
   std::uint64_t seq = 0;  // the MoveWindow it waits for; also its deadline
   Time started{};
+  std::size_t window_hint = 0;  // Verify the id before use. A listing can reorder the windows.
 };
 
-// A window.focus in flight: the raise comes first, then its app is summoned.
+// A successful raise only acknowledges the AX write. The owning app must
+// be frontmost and we must observe the exact window focused afterwards.
 struct PendingFocus {
+  enum class Phase { Raising, Activating, Forcing, Verifying };
   WindowId id = 0;
   std::optional<ReplyTo> reply;
-  std::uint64_t seq = 0;  // the RaiseWindow it waits for; also its deadline
+  std::uint64_t seq = 0;  // current phase's operation and deadline
   Time started{};
+  Phase phase = Phase::Raising;
+  Time verifying_since{};
+  std::uint64_t recheck = 0;
+  std::size_t attempts = 0;
+};
+
+// Reconsider previously refused geometry on the next request after this
+// interval. There is no periodic retry.
+inline constexpr std::chrono::seconds kFrameEvidenceTTL{30};
+
+// Consecutive readbacks of one requested frame. Kept only for mismatches,
+// including successful writes clamped by the app.
+struct FrameEvidence {
+  std::optional<Rect> target;
+  Rect observed;
+  bool refused = false;
+  bool repeated = false;
+  Time at{};
+  double min_w = 0;
+  double min_h = 0;
+
+  bool matches(const Rect& request, const Rect& current, Time now) const {
+    return repeated && target == request && observed == current && now >= at && now - at < kFrameEvidenceTTL;
+  }
 };
 
 struct PendingWait {
@@ -271,7 +341,29 @@ struct PendingWait {
   Time started{};
 };
 
+struct PlanRow {
+  WindowId id = 0;
+  std::uint64_t generation = 0;
+  std::string action;
+  std::string status;
+  std::optional<Rect> target = {};
+  std::optional<Rect> actual = {};
+};
+struct Applied {
+  std::uint64_t revision = 0;
+  bool dry_run = false;
+  bool complete = true;
+  std::vector<PlanRow> changes = {};
+};
+struct PendingPlan {
+  ReplyTo destination;
+  Applied result;
+  std::size_t remaining;
+};
+
 struct State {
+  std::map<std::uint64_t, PendingPlan> plans;
+  std::uint64_t next_plan = 1;
   // Regular (Dock) apps, most recently active first.
   std::vector<RunningApp> apps;
   std::optional<Pid> front;
@@ -283,6 +375,9 @@ struct State {
   // report them, but they have not closed. They come back without
   // window.created and keep their homes.
   FlatMap<WindowId, Window> elsewhere;
+  // A different app observed the same window number during confirmation.
+  // Re-list it after release instead of trusting the earlier snapshot.
+  FlatMap<WindowId, Pid> contenders;
   // Each app's focused window.
   FlatMap<Pid, WindowId> focused;
   std::vector<Screen> screens;  // the main display first
@@ -293,10 +388,13 @@ struct State {
   std::vector<Hook> hooks;
   ConfigStatus config;
   Capabilities caps;
+  Time access_since{};  // ignore delayed AX inventories from a previous grant
+  bool paused = false;  // keep observing, without running bindings or changing windows
   // The latest summon wins, so at most one is in flight.
   std::optional<PendingSummon> summon;
   std::vector<PendingWait> waits;  // at most kMaxWaits
   FlatMap<WindowId, PendingFrame> framing;
+  FlatMap<WindowId, FrameEvidence> frame_evidence;
   std::optional<PendingFocus> focusing;
   // Where each window belongs: the frame ssg last put it at, or where it was
   // when ssg first saw it. A window dragged away can be sent back here.
@@ -313,11 +411,12 @@ struct State {
   double pointer_x = 0;
   double pointer_y = 0;
   // Strings Lua keeps across reloads (store.set).
-  std::map<std::string, std::string> store;
+  StringStore store;
   // One entry per config load in flight, oldest first: who asked for it, if
   // anyone. Loads finish in order, so each result answers the front entry.
   std::deque<std::optional<ReplyTo>> reloads;
   std::uint64_t next_deadline = 1;
+  std::uint64_t next_generation = 1;
 };
 
 // ---------------------------------------------------------------------------
@@ -357,9 +456,14 @@ struct DoctorReport {
   Capabilities caps;
   ConfigStatus config;
   std::vector<std::string> findings;  // empty when nothing needs attention
+  bool paused = false;
+};
+struct PauseStatus {
+  bool paused = false;
 };
 
-using Response = std::variant<Pong, Failure, Summoned, Fronted, Framed, Reloaded, DoctorReport, Stored>;
+using Response =
+    std::variant<Pong, Failure, Summoned, Fronted, Framed, Reloaded, DoctorReport, Stored, Applied, PauseStatus>;
 
 // ---------------------------------------------------------------------------
 // Events: facts the platform reports.
@@ -399,6 +503,9 @@ struct WindowsListed {
   // Windows the app had that macOS no longer reports because they are on a
   // Desktop that is not showing. Any other window missing has closed.
   std::vector<WindowId> elsewhere = {};
+  // A partial listing or the first ambiguous miss cannot close a window.
+  // Preserve it in its last location until a later authoritative listing.
+  std::vector<WindowId> unconfirmed = {};
 };
 // One window moved, resized, was retitled, minimized or restored.
 struct WindowUpdated {
@@ -409,6 +516,8 @@ struct WindowFocused {
   Pid pid = 0;
   WindowId id = 0;  // 0: the app confirmed it has no focused window
   Time at{};
+  std::uint64_t seq = 0;  // zero for ordinary observer notifications
+  std::uint64_t generation = 0;
 };
 // The answer to one RaiseWindow.
 struct WindowRaised {
@@ -439,6 +548,7 @@ struct WindowFramed {
 struct ScreensChanged {
   std::vector<Screen> screens;
   Time at{};
+  bool force_reflow = false;  // the inventory has settled, even if a Space change was cancelled
 };
 struct LaunchFailed {
   std::string bundle_id;
@@ -525,6 +635,7 @@ struct MoveWindow {
   WindowId id = 0;
   Rect target;
   std::uint64_t seq = 0;
+  std::uint64_t generation = 0;
 };
 // Raise a window within its app and make it the app's main window.
 // Answered by exactly one WindowRaised, unless the app goes away first.
@@ -532,8 +643,15 @@ struct RaiseWindow {
   Pid pid = 0;
   WindowId id = 0;
   std::uint64_t seq = 0;
+  std::uint64_t generation = 0;
 };
-// Start or stop following an app's windows.
+// Read the owning app's focused window on its AX queue after activation.
+struct VerifyFocus {
+  Pid pid = 0;
+  std::uint64_t seq = 0;
+};
+// Start or stop following an app's windows. Watching an existing app
+// requests one coalesced inventory refresh for that app.
 struct WatchWindows {
   Pid pid = 0;
 };
@@ -581,11 +699,12 @@ struct Log {
 };
 
 using Effect = std::variant<Activate, Reopen, ForceFront, Launch, MoveWindow, RaiseWindow, WatchWindows, UnwatchWindows,
-                            StartDeadline, LoadConfig, CallLua, Reply, Log, ReplyState>;
+                            StartDeadline, LoadConfig, CallLua, Reply, Log, ReplyState, VerifyFocus>;
 
 // Trace names in variant order. Both kinds of reply count as "Reply".
 inline constexpr std::array<std::string_view, std::variant_size_v<Effect>> kEffectNames = {
-    "Activate",       "Reopen",        "ForceFront", "Launch",  "MoveWindow", "RaiseWindow", "WatchWindows",
-    "UnwatchWindows", "StartDeadline", "LoadConfig", "CallLua", "Reply",      "Log",         "Reply"};
+    "Activate",     "Reopen",         "ForceFront",    "Launch",     "MoveWindow", "RaiseWindow",
+    "WatchWindows", "UnwatchWindows", "StartDeadline", "LoadConfig", "CallLua",    "Reply",
+    "Log",          "Reply",          "VerifyFocus"};
 
 }  // namespace ssg
