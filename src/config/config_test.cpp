@@ -33,27 +33,21 @@ struct TempConfig {
 
 }  // namespace
 
-TEST_CASE("a focus highlight is opt-in and reloads with the config") {
+TEST_CASE("legacy outline settings preserve bindings and tiling hooks on reload") {
   config::Runtime lua;
-  auto initial = TempConfig("").load(lua);
-  REQUIRE(initial);
-  CHECK_FALSE(initial->highlight);
-  auto enabled = TempConfig("ssg.highlight(true)").load(lua);
-  REQUIRE(enabled);
-  REQUIRE(enabled->highlight);
-  CHECK(*enabled->highlight == HighlightStyle{0xffffff, 2, 12});
-  auto custom = TempConfig(R"(ssg.highlight { color = "#12aB0f", width = 1.5, radius = 0 })").load(lua);
-  REQUIRE(custom);
-  CHECK(custom->highlight == HighlightStyle{0x12ab0f, 1.5, 0});
-  auto reset = TempConfig("ssg.highlight { width = 3 }").load(lua);
-  REQUIRE(reset);
-  CHECK(reset->highlight == HighlightStyle{0xffffff, 3, 12});
-  auto disabled = TempConfig("ssg.highlight(true); ssg.highlight(false)").load(lua);
-  REQUIRE(disabled);
-  CHECK_FALSE(disabled->highlight);
-  auto omitted = TempConfig("").load(lua);
-  REQUIRE(omitted);
-  CHECK_FALSE(omitted->highlight);
+  for (const char* setting : {"true", "false", "{ color = '#12aB0f', width = 1.5, radius = 0 }"}) {
+    CAPTURE(setting);
+    auto cfg = TempConfig(std::format(R"(
+ssg.highlight({})
+require("ssg.tile").setup()
+ssg.bind("alt-q", "focus.previous")
+)",
+                                      setting))
+                   .load(lua);
+    REQUIRE_MESSAGE(cfg, cfg.error());
+    CHECK(cfg->bindings.size() == 1);
+    CHECK(cfg->hooks.size() == 5);
+  }
 }
 
 TEST_CASE("a malformed highlight fails config validation") {
@@ -579,7 +573,6 @@ TEST_CASE("tile projections and actions are unavailable without setup or an acti
   auto world = kWorld;
   world.screens = {{1, "display", {0, 0, 900, 700}, {0, 30, 900, 670}}};
   CHECK_FALSE(runtime.tile_status(world).value());
-  CHECK(runtime.drop_zones(1, world).value().empty());
   CHECK_FALSE(runtime.tile_action("bsp", world));
   REQUIRE(TempConfig("require('ssg.tile')").load(runtime, world));
   CHECK_FALSE(runtime.tile_status(world).value());
@@ -592,11 +585,10 @@ TEST_CASE("tile projections and actions are unavailable without setup or an acti
   CHECK_FALSE(runtime.tile_action("stack", world));
 }
 
-TEST_CASE("tile projection calls cannot issue commands or return invalid native geometry") {
+TEST_CASE("tile projection calls cannot issue commands") {
   TempConfig cfg(R"(
 local tile = require("ssg.tile").setup()
 tile._status = function() ssg.run("focus.previous") end
-tile._drop_zones = function(id) return { id, 0, 0, 400, 200, 0, 0/0, 400, 200 } end
 ssg.bind("alt-q", function() ssg.run("focus.previous") end)
 )");
   auto world = kWorld;
@@ -606,7 +598,6 @@ ssg.bind("alt-q", function() ssg.run("focus.previous") end)
   REQUIRE(config);
   for (int i = 0; i < 10; ++i) {
     CHECK_FALSE(runtime.tile_status(world));
-    CHECK_FALSE(runtime.drop_zones(9, world));
   }
   auto out = runtime.call(function_for(config->bindings, "alt-q"), world);
   REQUIRE(out);

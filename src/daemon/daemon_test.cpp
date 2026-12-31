@@ -31,19 +31,17 @@ std::vector<Window> windows{{101, 42, "A", {40, 60, 600, 420}}, {102, 42, "B", {
 Screen screen{5, "Sample display", {0, 0, 1280, 900}, {0, 24, 1280, 876}, 3};
 LayoutGate gate;
 std::vector<Chord> chords;
-std::optional<HotkeyTap::Drag> drag;
-std::function<void()> lost, motion, request, transitioning;
+std::function<void()> lost, request;
 std::function<void(ScreensChanged)> settled;
 std::function<void(MenuAction)> choose;
 Post events, input;
 std::optional<MenuState> menu;
 std::optional<Inspection> inspector;
-std::optional<HighlightTarget> outline;
 int writes = 0, attempt = 0;
 bool paused = false;
 bool trusted = true;
 bool interrupt_next_write = false;
-WindowId raised = 0;
+WindowId raised = 0, verified = 0;
 std::string socket_path;
 
 // Pump the main thread while Lua and IPC use their production queues.
@@ -153,9 +151,7 @@ bool Workspace::force_front(Pid) {
 struct Windows::Impl {};
 Windows::Windows(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Windows::~Windows() = default;
-std::unique_ptr<Windows> Windows::start(Post post, std::function<void()> transitioning,
-                                        std::function<void(ScreensChanged)> settled) {
-  fixture::transitioning = std::move(transitioning);
+std::unique_ptr<Windows> Windows::start(Post post, std::function<void(ScreensChanged)> settled) {
   fixture::settled = std::move(settled);
   fixture::events = std::move(post);
   fixture::events(ScreensChanged{{fixture::screen}, now()});
@@ -185,7 +181,6 @@ void Windows::set_frame(Pid, WindowId id, Rect rectangle, std::uint64_t seq, std
   events(WindowFramed{id, seq, *it, "", now()});
   if (std::exchange(interrupt_next_write, false)) {
     gate.begin();
-    transitioning();
   }
 }
 void Windows::raise(Pid, WindowId id, std::uint64_t seq, std::uint64_t) {
@@ -197,6 +192,7 @@ void Windows::verify_focus(Pid pid, std::uint64_t seq) {
   const auto it = std::ranges::find(fixture::windows, fixture::raised, &Window::id);
   REQUIRE(it != fixture::windows.end());
   fixture::events(WindowFocused{pid, it->id, now(), seq, it->generation});
+  fixture::verified = it->id;
 }
 
 struct HotkeyTap::Impl {};
@@ -204,10 +200,8 @@ HotkeyTap::HotkeyTap(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 HotkeyTap::~HotkeyTap() {
   fixture::chords.clear();
 }
-std::expected<std::unique_ptr<HotkeyTap>, std::string> HotkeyTap::start(bool, Post post, std::function<void()> lost,
-                                                                        std::function<void()> motion) {
+std::expected<std::unique_ptr<HotkeyTap>, std::string> HotkeyTap::start(bool, Post post, std::function<void()> lost) {
   fixture::lost = std::move(lost);
-  fixture::motion = std::move(motion);
   fixture::input = std::move(post);
   ++fixture::attempt;
   return std::unique_ptr<HotkeyTap>(new HotkeyTap(nullptr));
@@ -218,19 +212,6 @@ bool HotkeyTap::live() const {
 void HotkeyTap::set_chords(std::vector<Chord> v) {
   fixture::chords = std::move(v);
 }
-std::optional<HotkeyTap::Drag> HotkeyTap::drag(bool) {
-  return fixture::drag;
-}
-std::optional<Rect> drag_bounds(WindowId, Pid) {
-  return {};
-}
-struct Highlight::Impl {};
-Highlight::Highlight() = default;
-Highlight::~Highlight() = default;
-void Highlight::update(std::optional<HighlightTarget> t) {
-  fixture::outline = t;
-}
-
 struct StatusMenu::Impl {};
 StatusMenu::StatusMenu(std::function<void()> open, std::function<void(MenuAction)> choose) {
   fixture::request = std::move(open);
@@ -276,26 +257,20 @@ void run_loop(const std::function<void()>&, bool has_menu) {
   auto a = windows[0].frame, b = windows[1].frame;
   REQUIRE(a.x != b.x);
 
-  // Drag across an equal-sized split. The preview must not move a window.
+  // Drag across an equal-sized split. Only release may move the other window.
   {
     const auto initial = writes;
     Time pressed = now();
     input(PointerChanged{true, false, pressed, a.x + 60, a.y + 12});
-    drag = HotkeyTap::Drag{101, pressed, b.x + 60, b.y + 12};
     auto moved = windows[0];
     moved.frame.x = b.x;
     windows[0] = moved;
     events(WindowUpdated{moved, now()});
-    motion();
-    wait_for("see white swap outline before release",
-             [] { return outline && outline->id == 102 && outline->style.color == 0xffffff; });
+    drain();
     REQUIRE(writes == initial);
-    REQUIRE((outline->frame.x == b.x && outline->frame.w == b.w));
-    drag.reset();
     input(PointerChanged{false, true, now(), b.x + 60, b.y + 12});
   }
-  wait_for("swap lands on predicted tile",
-           [&] { return windows[1].frame.x == a.x && windows[0].frame.x == b.x && !outline; });
+  wait_for("release swaps the two tiles", [&] { return windows[1].frame.x == a.x && windows[0].frame.x == b.x; });
   drain();
   show();
   REQUIRE(menu->undo);
@@ -309,10 +284,8 @@ void run_loop(const std::function<void()>&, bool has_menu) {
 
   drain();
   show();
-  choose(MenuAction::Outline);
-  REQUIRE(outline);
   choose(MenuAction::Pause);
-  REQUIRE((chords.empty() && paused && !outline));
+  REQUIRE((chords.empty() && paused));
   auto before = writes;
   windows.push_back({103, 42, "C", {120, 200, 240, 300}});
   events(WindowsListed{42, windows, 101, now()});
@@ -336,10 +309,7 @@ void run_loop(const std::function<void()>&, bool has_menu) {
   show();
   REQUIRE(menu->notice.empty());
 
-  REQUIRE(outline);
   gate.begin();
-  transitioning();
-  REQUIRE_FALSE(outline);
   before = writes;
   windows.push_back({104, 42, "D", {100, 100, 400, 300}});
   events(WindowsListed{42, windows, 101, now()});
@@ -356,8 +326,7 @@ void run_loop(const std::function<void()>&, bool has_menu) {
   REQUIRE(gate.settle(epoch));
   screen.name = "Updated display";
   settled(ScreensChanged{{screen}, now(), true});
-  wait_for("the creation hook sees the settled screen",
-           [&] { return raised == 104 && outline && outline->id == 104 && writes > before; });
+  wait_for("the creation hook sees the settled screen", [&] { return verified == 104 && writes > before; });
   drain();
   show();
   REQUIRE(menu->desktop == "Updated display  ·  Split  ·  4 windows");
@@ -372,7 +341,7 @@ void run_loop(const std::function<void()>&, bool has_menu) {
   REQUIRE(receive(*listener).contains(R"("id":104)"));
   trusted = false;
   REQUIRE(rpc("doctor").contains(R"("accessibility":false)"));
-  REQUIRE((!inspector && !outline && chords.empty()));
+  REQUIRE((!inspector && chords.empty()));
   auto revoked = receive(*listener);
   REQUIRE(revoked.contains(R"("order":[])"));
   REQUIRE(revoked.contains(R"("removed":[)"));
@@ -421,7 +390,6 @@ void run_loop(const std::function<void()>&, bool has_menu) {
   // The pending creation belongs to neither a key nor a new pause entrant.
   for (bool resume_first : {false, true}) {
     gate.begin();
-    transitioning();
     auto next = gate.refresh();
     windows.push_back({resume_first ? 108u : 107u, 42, "Pending", {50, 80, 380, 400}});
     events(WindowsListed{42, windows, 101, now()});
@@ -447,7 +415,7 @@ void run_loop(const std::function<void()>&, bool has_menu) {
 }
 }  // namespace ssg::platform
 
-TEST_CASE("daemon menu actions, drag prediction, pause, listener recovery and Space settlement") {
+TEST_CASE("daemon menu actions, drag release, pause, listener recovery and Space settlement") {
   namespace fs = std::filesystem;
   char directory[] = "/tmp/ssg-desktop.XXXXXX";
   REQUIRE(::mkdtemp(directory));
@@ -464,7 +432,8 @@ TEST_CASE("daemon menu actions, drag prediction, pause, listener recovery and Sp
   ssg::platform::fixture::socket_path = options.socket_path;
   std::ofstream(options.config_path) << R"(
     local tile = require("ssg.tile")
-    tile.setup { layout = "stack", gap = 12, rules = {{ app = "com.example.Window", mode = "tile" }} }
+    ssg.highlight(true)
+    tile.setup { layout = "stack", gap = 12, drag_preview = true, rules = {{ app = "com.example.Window", mode = "tile" }} }
     ssg.bind("alt-a", function() tile.layout("bsp") end)
     ssg.on("window.created", function(w)
       if w.id == 104 then

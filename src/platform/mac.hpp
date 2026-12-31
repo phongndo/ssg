@@ -14,7 +14,6 @@
 #include <string>
 #include <vector>
 
-#include "core/highlight.hpp"
 #include "core/model.hpp"
 
 namespace ssg::platform {
@@ -27,18 +26,6 @@ Time now();
 void run_loop(const std::function<void()>& on_access, bool has_menu);
 void show_setup(const std::function<void()>& granted);
 void stop_loop();
-
-// A single click-through border. Owned and updated on the main thread.
-class Highlight {
- public:
-  Highlight();
-  ~Highlight();
-  void update(std::optional<HighlightTarget> target);
-
- private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
-};
 
 // Runs `fn` on the main thread's queue.
 void on_main(std::function<void()> fn);
@@ -57,26 +44,15 @@ void log(Log::Level level, std::string_view message);
 // a binding and posts them as KeyDown; every other key passes untouched.
 class HotkeyTap {
  public:
-  struct Drag {
-    WindowId window;
-    Time pressed;
-    double x;
-    double y;
-  };
-
   // With `listen_only`, keys are reported but never swallowed.
   // Callbacks are asynchronous and must never wait on the main thread.
   static std::expected<std::unique_ptr<HotkeyTap>, std::string> start(bool listen_only, Post post,
-                                                                      std::function<void()> lost,
-                                                                      std::function<void()> motion);
+                                                                      std::function<void()> lost);
   ~HotkeyTap();
   bool live() const;
 
   // The chords to act on. Safe from any thread.
   void set_chords(std::vector<Chord> chords);
-  // Only the start of a real drag is signalled until a preview is available.
-  // Multiple samples coalesce while one is waiting on the main thread.
-  std::optional<Drag> drag(bool track);
 
   struct Impl;
 
@@ -84,10 +60,6 @@ class HotkeyTap {
   explicit HotkeyTap(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
-
-// Some apps defer their AX move notification until the mouse is released.
-// Check only the pressed window's public bounds, never its contents.
-std::optional<Rect> drag_bounds(WindowId id, Pid owner);
 
 // Running apps, activation and launching, through NSWorkspace.
 class Workspace {
@@ -125,11 +97,8 @@ dispatch_queue_attr_t serial_queue();
 
 class Windows {
  public:
-  // Main-thread callbacks. transitioning runs once when the layout gate
-  // closes, after start returns. settled updates the screen snapshot in
-  // the same main-queue turn as reopening the gate.
-  static std::unique_ptr<Windows> start(Post post, std::function<void()> transitioning,
-                                        std::function<void(ScreensChanged)> settled);
+  // Update the main-thread screen snapshot in the same turn as reopening the layout gate.
+  static std::unique_ptr<Windows> start(Post post, std::function<void(ScreensChanged)> settled);
   // Waits briefly for each app's queue; a hung app is left behind.
   ~Windows();
 

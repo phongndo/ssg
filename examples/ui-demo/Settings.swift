@@ -5,22 +5,7 @@ extension Demo {
     let card = body.panel(\.section)
     let preview = body.panel(\.lower)
     preview.text("Preview", { $0.label(0) }, weight: .semibold)
-    if page == .focus {
-      focusControls(in: card)
-      preview.segments(
-        Layout.allCases.map(\.menuTitle), selected: Layout.allCases.firstIndex(of: desk.layout)!,
-        name: "Window layout", in: { $0.controls(0) }, target: self,
-        action: #selector(pickLayout(_:)))
-    } else {
-      layoutControls(in: card)
-      let toggle = outlineSwitch(in: preview)
-      let width = toggle.frame.width
-      preview.text(
-        "Focus outline",
-        { grid in
-          grid.controls(0).divided(atDistance: width + grid.spacing - 4, from: .maxXEdge).remainder
-        }, align: .right)
-    }
+    layoutControls(in: card)
     if paused {
       for panel in [card, preview] {
         for case let control as NSControl in panel.subviews where !(control is NSTextField) {
@@ -41,76 +26,6 @@ extension Demo {
       return Rect(x: row.minX + 54, y: row.midY - 12, width: 24, height: 24)
     }
     preview.put(desk, \.preview)
-  }
-
-  @discardableResult
-  func outlineSwitch(in card: Canvas) -> NSSwitch {
-    let toggle = NSSwitch()
-    toggle.controlSize = .small
-    toggle.sizeToFit()
-    toggle.state = desk.highlight ? .on : .off
-    toggle.setAccessibilityLabel("Focus outline")
-    toggle.target = self
-    toggle.action = #selector(toggleHighlight(_:))
-    // Small switches are drawn four points inside their hit area.
-    let size = toggle.frame.size
-    card.put(toggle) { grid in
-      let row = grid.row(0)
-      return Rect(
-        x: row.maxX - size.width + 4, y: (row.midY - size.height / 2).rounded(),
-        width: size.width, height: size.height)
-    }
-    return toggle
-  }
-
-  func focusControls(in card: Canvas) {
-    for i in 1..<4 { card.rule { $0.row(i) } }
-    card.label("Focus outline", row: 0)
-    outlineSwitch(in: card)
-    card.label("Color", row: 1)
-    let diameter: CGFloat = 20
-    for (i, swatch) in Swatch.palette.enumerated() {
-      let button = card.choice(
-        swatch.name,
-        { grid in
-          let colors = grid.controls(1)
-          let step = (colors.width - diameter) / CGFloat(Swatch.palette.count - 1)
-          return Rect(
-            x: colors.minX + (CGFloat(i) * step).rounded(),
-            y: (colors.midY - diameter / 2).rounded(),
-            width: diameter, height: diameter
-          ).insetBy(dx: -5, dy: -5)
-        },
-        selected: desk.swatch.rgb == swatch.rgb,
-        action: { [weak desk] in
-          desk?.swatch = swatch
-          desk?.redraw()
-        },
-        paint: { box, selected in
-          let spot = box.insetBy(dx: 5, dy: 5)
-          spot.fill(swatch.color, radius: diameter / 2)
-          spot.outline(.black.withAlphaComponent(0.17), radius: diameter / 2, width: 0.75)
-          if selected { symbol("checkmark", in: spot.insetBy(dx: 3.5, dy: 3.5), color: .black) }
-        })
-      button.toolTip = swatch.name
-      button.isEnabled = desk.highlight
-      button.alphaValue = desk.highlight ? 1 : 0.4
-    }
-
-    card.slider(
-      "Line width", row: 2, value: desk.thickness, range: 0.5...12, step: 0.5,
-      enabled: desk.highlight
-    ) { [weak desk] value in
-      desk?.thickness = value
-      desk?.redraw()
-    }
-    card.slider(
-      "Corner radius", row: 3, value: Double(desk.corner), range: 0...64,
-      enabled: desk.highlight
-    ) { [weak desk] value in
-      desk?.corner = Int(value)
-      desk?.redraw()
-    }
   }
 
   func layoutControls(in card: Canvas) {
@@ -148,25 +63,6 @@ extension Demo {
       action: #selector(setColumns(_:)))
     columns.isEnabled = desk.layout == .scroll
     columns.toolTip = "Choose Scroll to change the number of visible columns"
-  }
-
-  @objc func pickLayout(_ sender: NSSegmentedControl) {
-    guard Layout.allCases.indices.contains(sender.selectedSegment) else { return }
-    desk.layout = Layout.allCases[sender.selectedSegment]
-    desk.redraw()
-  }
-
-  @objc func toggleHighlight(_ sender: NSSwitch) {
-    desk.highlight = sender.state == .on
-    if page == .focus {
-      for case let control as NSControl in sender.superview?.subviews ?? [] {
-        if control is SettingSlider || control is ActionButton {
-          control.isEnabled = desk.highlight
-        }
-        if control is ActionButton { control.alphaValue = desk.highlight ? 1 : 0.4 }
-      }
-    }
-    desk.redraw()
   }
 
   @objc func setColumns(_ sender: NSSegmentedControl) {
@@ -272,7 +168,7 @@ extension Demo {
     if paused {
       actions.text("Demo paused", title, weight: .semibold)
       actions.text(
-        "The sample windows stay in place. Resume to use layout controls and the focus outline.",
+        "The sample windows stay in place. Resume to use layout controls.",
         \.message,
         color: .secondaryLabelColor)
       let resume = actions.button("Resume", right) { [weak self] in self?.togglePause() }

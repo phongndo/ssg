@@ -80,7 +80,7 @@ Each release file has a [build provenance attestation](https://docs.github.com/e
 which ties it to this repository's release workflow:
 
 ```sh
-gh attestation verify ssg-v0.2.0-macos-universal.tar.gz --repo phongndo/ssg
+gh attestation verify ssg-v0.2.1-macos-universal.tar.gz --repo phongndo/ssg
 ```
 
 ssg is signed, but not notarized by Apple. The installs above are not affected; if
@@ -206,8 +206,8 @@ history as Lua. Layout controls appear when your config calls `tile.setup`.
 the reason it was tiled, floated, ignored or suspended. A matching rule
 is numbered from 1 in the order it appears in `rules`.
 
-**Pause SSG** releases bound keys, hides outlines and stops automatic and
-requested window changes. Queries, plan previews and config reloads still
+**Pause SSG** releases bound keys and stops automatic and requested
+window changes. Queries, plan previews and config reloads still
 work. SSG keeps track of windows that open or close. **Resume SSG** uses
 the current inventory to refresh layouts, preserving manual Stack snaps.
 Pause lasts until resume or a daemon restart. Use `ssg service start --no-menu`
@@ -215,36 +215,19 @@ for keyboard and CLI control alone. Listen-only mode also omits the menu.
 
 If macOS disconnects the keyboard listener, SSG retries automatically.
 Check `ssg doctor` for the current listener and Accessibility status.
-During a Desktop or display change, SSG hides outlines and waits for a
-stable layout before moving windows. If you press a Lua shortcut during
+During a Desktop or display change, SSG waits for a stable layout before
+moving windows. If you press a Lua shortcut during
 the switch, press it again once the Desktop settles. SSG discards the
 keypress to avoid acting on a different window.
 
-### Focus outline and drag preview
+### Drag to swap
 
-Add `ssg.highlight(true)` to the top level of `~/.config/ssg/init.lua` and run
-`ssg reload` for a white, 2-point outline on the focused window. It follows
-focus and frame changes, passes clicks through, and hides in Mission Control
-and for full-screen windows. It works with or without tiling.
+In Split and Scroll, drag a tiled window by its title bar and release over
+another tile to swap them. In Stack, releasing a dragged window returns it
+to its saved position by default.
 
-To customize the defaults, use a table in place of `true`.
-
-```lua
-ssg.highlight { color = "#FFFFFF", width = 2, radius = 12 }
-```
-
-Width accepts 0.5 to 12 points and radius accepts 0 to 64 points. Remove the
-line or use `ssg.highlight(false)` to switch it off on reload.
-The menu's **Focus Outline** switch lasts until the next config reload or
-restart.
-
-In Split and Scroll, drag a tiled window over another tile to preview a
-swap. A white outline marks the destination. Release to swap. The preview
-requires a confirmed move. It stays off for resizes, floating windows and
-zoomed layouts. In Split, SSG also skips the preview if windows have
-different minimum sizes and the workspace has more than 64 members.
-To disable it, set `drag_preview = false` inside `tile.setup { … }`.
-The focus outline and the drag preview are independent.
+SSG 0.2.1 removes focus and drag outlines. Existing `ssg.highlight(...)`
+calls and `drag_preview` settings still load and can be removed.
 
 ### Layout controls
 

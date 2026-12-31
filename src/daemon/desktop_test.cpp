@@ -22,7 +22,7 @@ State desktop() {
 TEST_CASE("desktop menu shows the active display and layout without enabling blocked actions") {
   State s = desktop();
   config::TileStatus tiles{"bsp", 1, true, false, 42};
-  auto status = [&] { return menu_state(s, s.caps, &tiles, true, false); };
+  auto status = [&] { return menu_state(s, s.caps, &tiles, false); };
   CHECK(status().desktop == "Left  ·  Split  ·  1 window");
   CHECK(status().notice.empty());
   CHECK(status().undo);
@@ -36,9 +36,9 @@ TEST_CASE("desktop menu shows the active display and layout without enabling blo
   CHECK_FALSE(status().foreground);
   tiles.managed = 2;
   CHECK(status().desktop.ends_with("2 windows"));
-  CHECK_FALSE(menu_state(s, s.caps, &tiles, true, true).editable);
-  CHECK_FALSE(menu_state(s, s.caps, &tiles, true, true).inspect);
-  CHECK(menu_state(s, s.caps, nullptr, true, false).layout.empty());
+  CHECK_FALSE(menu_state(s, s.caps, &tiles, true).editable);
+  CHECK_FALSE(menu_state(s, s.caps, &tiles, true).inspect);
+  CHECK(menu_state(s, s.caps, nullptr, false).layout.empty());
   s.paused = true;
   CHECK_FALSE(status().editable);
   CHECK_FALSE(status().undo);
@@ -52,7 +52,9 @@ TEST_CASE("focused lookup can inspect ignored dialogs but never a stale owner") 
   State s = desktop();
   s.windows.front().standard = false;
   REQUIRE(focused_window(s));
-  CHECK_FALSE(highlight_target(s, {}));
+  s.apps.front().hidden = true;
+  CHECK_FALSE(focused_window(s));
+  s.apps.front().hidden = false;
   s.windows.front().pid = 8;
   CHECK_FALSE(focused_window(s));
   s.front.reset();

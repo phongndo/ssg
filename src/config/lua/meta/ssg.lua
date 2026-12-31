@@ -77,13 +77,9 @@ ssg = {}
 ---@type string
 ssg.version = ""
 
----@class ssg.Highlight
----@field color? string Hex RGB color in #RRGGBB form. Defaults to white.
----@field width? number Stroke width in points, 0.5 to 12. Defaults to 2.
----@field radius? number Corner radius in points, 0 to 64. Defaults to 12.
-
----Outline the focused window. Set at the top level of the config. Off by default.
----@param options boolean|ssg.Highlight
+---Ignored since 0.2.1. Existing configurations can remove this call.
+---@deprecated
+---@param options boolean|table
 function ssg.highlight(options) end
 
 ---Binds a key, such as "alt-shift-h", to a command or a Lua function.

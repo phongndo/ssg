@@ -106,7 +106,6 @@ struct Session {
   bool loading = false;
   std::vector<Binding> bindings;
   std::vector<Hook> hooks;
-  std::optional<HighlightStyle> highlight;
   // While a bound function runs: the commands it issues.
   std::vector<Command>* commands = nullptr;
   // While Lua runs: when to stop it, and what to say (formatted lazily on overtime).
@@ -460,19 +459,12 @@ std::optional<Command> try_read_command_fast(lua_State* L, std::string_view meth
   return std::nullopt;
 }
 
-// ssg.highlight(true | false | { color = "#ffffff", width = 2, radius = 12 })
+// Keep 0.2.0 config validation on reload. No outline settings are stored or rendered.
 std::string highlight(lua_State* L, Session& s) {
   if (!s.loading) return "ssg.highlight works only while the config loads, at its top level";
   if (lua_gettop(L) != 1) return "ssg.highlight takes one boolean or a table of options";
-  if (lua_type(L, 1) == LUA_TBOOLEAN) {
-    if (lua_toboolean(L, 1))
-      s.highlight.emplace();
-    else
-      s.highlight.reset();
-    return {};
-  }
+  if (lua_type(L, 1) == LUA_TBOOLEAN) return {};
   if (lua_type(L, 1) != LUA_TTABLE) return "ssg.highlight needs a boolean or a table of options";
-  HighlightStyle style;
   lua_pushnil(L);
   while (lua_next(L, 1)) {
     if (lua_type(L, -2) != LUA_TSTRING) return "ssg.highlight options need named keys";
@@ -480,7 +472,8 @@ std::string highlight(lua_State* L, Session& s) {
     if (key == "color") {
       if (lua_type(L, -1) != LUA_TSTRING || lua_rawlen(L, -1) != 7) return "ssg.highlight color must be #RRGGBB";
       const char* color = lua_tostring(L, -1);
-      auto result = std::from_chars(color + 1, color + 7, style.color, 16);
+      std::uint32_t rgb = 0;
+      auto result = std::from_chars(color + 1, color + 7, rgb, 16);
       if (*color != '#' || result.ec != std::errc{} || result.ptr != color + 7)
         return "ssg.highlight color must be #RRGGBB";
     } else if (key == "width" || key == "radius") {
@@ -488,17 +481,14 @@ std::string highlight(lua_State* L, Session& s) {
       double value = lua_tonumber(L, -1);
       if (key == "width") {
         if (!(value >= 0.5 && value <= 12)) return "ssg.highlight width must be between 0.5 and 12 points";
-        style.width = value;
       } else {
         if (!(value >= 0 && value <= 64)) return "ssg.highlight radius must be between 0 and 64 points";
-        style.radius = value;
       }
     } else {
       return std::format("unknown ssg.highlight option '{}'", key);
     }
     lua_pop(L, 1);
   }
-  s.highlight = style;
   return {};
 }
 
@@ -1292,7 +1282,7 @@ std::expected<Config, std::string> Runtime::load(const std::string& path, const 
   if (status != LUA_OK) return std::unexpected(pop_error(L));
 
   generation_ = next->generation;
-  Config config{std::move(next->bindings), std::move(next->hooks), next->highlight};
+  Config config{std::move(next->bindings), std::move(next->hooks)};
   next->bindings.clear();
   next->hooks.clear();
   lua_ = std::move(next);
@@ -1417,52 +1407,6 @@ std::expected<std::string, std::string> Runtime::explain(WindowId id, const Worl
   std::string policy;
   if (auto error = to_json(tile.L, -1, policy); !error.empty()) return std::unexpected(error);
   return valid_utf8(policy);
-}
-
-std::expected<std::vector<DropZone>, std::string> Runtime::drop_zones(WindowId id, const World& world) {
-  if (!lua_ || !id) return {};
-  TileCall tile(*lua_, world);
-  if (!tile.find("_drop_zones")) return {};
-  auto* L = tile.L;
-  lua_pushinteger(L, id);
-  if (auto result = tile.invoke(1, 1); !result) return std::unexpected(result.error());
-  if (lua_isnil(L, -1)) return {};
-  // Each row is (window, hit rectangle, landing rectangle). The former
-  // uses unrounded tile edges and the latter matches a window.frame command.
-  constexpr auto error = "invalid ssg.tile drop zones";
-  constexpr std::size_t stride = 9;
-  const auto n = lua_rawlen(L, -1);
-  if (!lua_istable(L, -1) || n % stride || n / stride > std::min(world.windows.size(), kMaxLayoutWindows))
-    return std::unexpected(error);
-  std::vector<DropZone> zones;
-  zones.reserve(n / stride);
-  lua_Integer index = 0;
-  auto read_rect = [&](Rect& r) {
-    for (double* field : {&r.x, &r.y, &r.w, &r.h}) {
-      if (lua_rawgeti(L, -1, ++index) != LUA_TNUMBER) return false;
-      *field = lua_tonumber(L, -1);
-      if (!std::isfinite(*field) || std::abs(*field) > 100000) return false;
-      lua_pop(L, 1);
-    }
-    return r.w >= 1 && r.h >= 1;
-  };
-  while (zones.size() < n / stride) {
-    lua_rawgeti(L, -1, ++index);
-    const auto value = lua_tointeger(L, -1);
-    if (!lua_isinteger(L, -1) || value <= 0 || value > std::numeric_limits<WindowId>::max() ||
-        (zones.empty() && value != id))
-      return std::unexpected(error);
-    lua_pop(L, 1);
-    DropZone zone{static_cast<WindowId>(value), {}};
-    auto* window = lua_->lookup(world, zone.id, n / stride >= 8);
-    if (!window) return std::unexpected(error);
-    zone.generation = window->generation;
-    Rect landing;
-    if (!read_rect(zone.frame) || !read_rect(landing)) return std::unexpected(error);
-    if (landing != zone.frame) zone.landing = landing;
-    zones.push_back(zone);
-  }
-  return zones;
 }
 
 std::expected<std::optional<TileStatus>, std::string> Runtime::tile_status(const World& world) {

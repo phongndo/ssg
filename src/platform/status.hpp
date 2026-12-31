@@ -8,7 +8,7 @@
 
 namespace ssg::platform {
 
-enum class MenuAction { Pause, Resume, Inspect, Stack, Split, Scroll, Undo, Redo, Outline, Reload, Access, Quit };
+enum class MenuAction { Pause, Resume, Inspect, Stack, Split, Scroll, Undo, Redo, Reload, Access, Quit };
 
 struct MenuState {
   std::string desktop;
@@ -20,7 +20,6 @@ struct MenuState {
   bool editable = false;
   bool undo = false;
   bool redo = false;
-  bool outline = false;
   bool foreground = false;
 };
 

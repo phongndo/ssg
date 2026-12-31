@@ -5,13 +5,11 @@ import AppKit
 enum Page: String, CaseIterable {
   case access = "Accessibility"
   case layout = "Layout"
-  case focus = "Focus"
   case keys = "Shortcuts"
   var tint: NSColor {
     switch self {
     case .access: NSColor(rgb: 0x2585F8)
     case .layout: NSColor(rgb: 0xF79221)
-    case .focus: NSColor(rgb: 0xF55440)
     case .keys: NSColor(rgb: 0x75777F)
     }
   }
@@ -20,7 +18,6 @@ enum Page: String, CaseIterable {
     case .access: "permission privacy security grant duplicate setup listener secure input rex"
     case .layout:
       "stack split bsp scroll columns gap spacing windows tiling inspect inspector floating display swap undo redo"
-    case .focus: "outline color highlight line width border corner radius"
     case .keys: "key bindings hotkeys finder previous app left right up down floating zoom balance"
     }
   }
@@ -28,7 +25,6 @@ enum Page: String, CaseIterable {
     switch self {
     case .access: "accessibility"
     case .layout: "rectangle.split.2x1"
-    case .focus: "viewfinder"
     case .keys: "keyboard"
     }
   }
@@ -114,12 +110,6 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
     root.put(body, \.body)
     setUpMenus()
     setUpSidebar()
-    if CommandLine.arguments.contains("--preview-highlight") {
-      scenario = .ready
-      page = .focus
-      desk.simulation = Simulation(layout: .split)
-      desk.highlight = true
-    }
     render()
     window.center()
     window.setFrameAutosaveName("SSG Demo Settings")
@@ -237,9 +227,6 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
         desk.simulation.canUndo
       add("Redo Layout Change", "arrow.uturn.forward", #selector(redoFromMenu)).isEnabled =
         desk.simulation.canRedo
-      let outline = add("Focus Outline", "viewfinder", #selector(toggleOutline))
-      outline.state = desk.highlight ? .on : .off
-      outline.isEnabled = !paused
       menu.addItem(.separator())
     }
     add("Settings…", "gearshape", #selector(settings), key: ",")
@@ -263,7 +250,7 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
       systemSymbolName: "chevron.left.forwardslash.chevron.right", accessibilityDescription: nil)
     copy.imagePosition = .imageLeading
     copy.imageHugsTitle = true
-    copy.toolTip = "Copy the preview’s layout and focus settings as Lua"
+    copy.toolTip = "Copy the preview’s layout settings as Lua"
     copy.onClick = { [weak self, weak copy] in
       guard let self, let copy else { return }
       let pasteboard = NSPasteboard.general
@@ -384,7 +371,7 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
   @objc func undoFromMenu() {
     guard desk.simulation.canUndo else { return }
     desk.simulation.undo()
-    updatePreview(.layout)
+    updatePreview()
   }
 
   @objc func redoLayout() {
@@ -398,7 +385,7 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
   @objc func redoFromMenu() {
     guard desk.simulation.canRedo else { return }
     desk.simulation.redo()
-    updatePreview(.layout)
+    updatePreview()
   }
 
   @objc func togglePause() {
@@ -445,9 +432,9 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
   }
 
   // Menu bar actions never bring the demo to the front.
-  func updatePreview(_ preferred: Page) {
-    if window.isVisible && page != .layout && page != .focus {
-      navigate(preferred)
+  func updatePreview() {
+    if window.isVisible && page != .layout {
+      navigate(.layout)
     } else {
       render()
     }
@@ -458,13 +445,7 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
       return
     }
     desk.layout = layout
-    updatePreview(.layout)
-  }
-
-  @objc func toggleOutline() {
-    guard scenario.canTile, !paused else { return }
-    desk.highlight.toggle()
-    updatePreview(.focus)
+    updatePreview()
   }
 
   @objc func showAccess() {
@@ -481,10 +462,6 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
     scenario = .start
     helpReturn = .start
     desk.simulation = Simulation()
-    desk.highlight = false
-    desk.thickness = 2
-    desk.corner = 12
-    desk.swatch = Swatch.palette[0]
     page = .access
     previous.removeAll()
     next.removeAll()
@@ -505,11 +482,11 @@ final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDeleg
     body.text(page.rawValue, \.title, size: Grid.titleSize, weight: .semibold)
     switch page {
     case .access: onboarding()
-    case .focus, .layout: workspace()
+    case .layout: workspace()
     case .keys: shortcuts()
     }
     root.arrange(Grid(root.bounds.size))
-    if page == .layout || page == .focus { desk.redraw() }
+    if page == .layout { desk.redraw() }
     window.recalculateKeyViewLoop()
   }
 

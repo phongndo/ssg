@@ -1410,26 +1410,14 @@ end)
   CHECK(after_128 < after_32 + 64.0);
 }
 
-TEST_CASE("ssg.tile: predictive drop zones match a real release and leave the layout alone") {
+TEST_CASE("ssg.tile: releasing at a tile boundary swaps once and supports undo and redo") {
   Sim sim("bsp");
   sim.open(1);
   sim.open(2);
   auto left = sim.frame(1), right = sim.frame(2);
   auto dragged = left;
   dragged.x += 40;
-  sim.find(1)->frame = dragged;
-  auto saved = sim.world.store.at("ssg.tile");
-  for (int i = 0; i < 5; ++i) {
-    auto zones = sim.lua.drop_zones(1, sim.world);
-    REQUIRE_MESSAGE(zones, zones.error());
-    REQUIRE(zones->size() == 2);
-    CHECK(zones->front().id == 1);
-    CHECK(zones->front().frame == left);
-    CHECK(zones->back().id == 2);
-    CHECK(zones->back().frame == right);
-  }
   CHECK_FALSE(sim.status().can_undo);
-  CHECK(sim.world.store.at("ssg.tile") == saved);
   sim.drag(1, dragged, right.x, right.y);
   CHECK(sim.frame(1) == right);
   CHECK(sim.frame(2) == left);
@@ -1439,61 +1427,6 @@ TEST_CASE("ssg.tile: predictive drop zones match a real release and leave the la
   REQUIRE(sim.status().can_redo);
   sim.apply(sim.lua.tile_action("redo", sim.world));
   CHECK(sim.frame(1) == right);
-}
-
-TEST_CASE("ssg.tile: no preview for resizing, hidden targets, floats, other displays or a shared source tile") {
-  Sim sim("bsp");
-  sim.open(1);
-  sim.open(2);
-  sim.open(3, 2);
-  auto empty = [&](WindowId id) {
-    auto zones = sim.lua.drop_zones(id, sim.world);
-    REQUIRE_MESSAGE(zones, zones.error());
-    CHECK(zones->empty());
-  };
-  empty(3);
-  empty(999);
-  sim.find(1)->frame.w += 3;
-  empty(1);
-  sim.find(1)->frame.w -= 3;
-  sim.find(2)->minimized = true;
-  empty(1);
-  sim.find(2)->minimized = false;
-  sim.find(1)->fullscreen = true;
-  empty(1);
-  sim.find(1)->fullscreen = false;
-  sim.world.screens.push_back({2, "Second", {1000, 0, 1000, 800}, {1000, 30, 1000, 770}, kDesktop});
-  sim.find(1)->frame.x += 1000;
-  empty(1);
-  sim.find(1)->frame.x -= 1000;
-  sim.focus(2);
-  sim.key("alt-c");
-  empty(1);
-  sim.open(4);
-  auto zones = sim.lua.drop_zones(1, sim.world);
-  REQUIRE(zones);
-  REQUIRE(zones->size() == 2);
-  CHECK(zones->back().id == 4);
-  sim.focus(1);
-  sim.key("alt-space");
-  empty(1);
-  sim.apply(sim.lua.tile_action("stack", sim.world));
-  empty(2);
-}
-
-TEST_CASE("ssg.tile: drop prediction doesn't admit a previously unseen window") {
-  Sim sim("bsp");
-  sim.open(1);
-  sim.open(2);
-  sim.existing(8357);
-  auto zones = sim.lua.drop_zones(1, sim.world);
-  REQUIRE(zones);
-  REQUIRE(zones->size() == 3);
-  sim.world.windows.pop_back();
-  sim.world.homes.erase(8357);
-  sim.key("alt-b");
-  CHECK_FALSE(sim.world.store.at("ssg.tile").contains("8357"));
-  check_tiled(sim);
 }
 
 TEST_CASE("ssg.tile: menu status and actions follow the focused display and replay guards") {
@@ -1601,17 +1534,17 @@ TEST_CASE("ssg.tile: reconciliation preserves off-Desktop membership, ratios and
   CHECK(sim.frame(2).w == 485);
 }
 
-TEST_CASE("ssg.tile: drag_preview can be disabled independently of actual swaps") {
-  Sim sim("bsp", "", "drag_preview=false");
-  sim.open(1);
-  sim.open(2);
-  auto left = sim.frame(1), right = sim.frame(2);
-  auto zones = sim.lua.drop_zones(1, sim.world);
-  REQUIRE(zones);
-  CHECK(zones->empty());
-  sim.drag(1, {400, 40, left.w, left.h}, 600, 70);
-  CHECK(sim.frame(1) == right);
-  CHECK(sim.frame(2) == left);
+TEST_CASE("ssg.tile: legacy drag_preview settings leave release swaps intact") {
+  for (const char* option : {"drag_preview=false", "drag_preview=true"}) {
+    CAPTURE(option);
+    Sim sim("bsp", "", option);
+    sim.open(1);
+    sim.open(2);
+    auto left = sim.frame(1), right = sim.frame(2);
+    sim.drag(1, {400, 40, left.w, left.h}, 600, 70);
+    CHECK(sim.frame(1) == right);
+    CHECK(sim.frame(2) == left);
+  }
 }
 
 TEST_CASE("ssg.tile: a scroll drag swaps visible columns without pulling the viewport along") {
@@ -1624,14 +1557,7 @@ TEST_CASE("ssg.tile: a scroll drag swaps visible columns without pulling the vie
     auto left = sim.frame(3), right = sim.frame(4);
     WindowId other = source == 3 ? 4 : 3;
     auto expected = sim.frame(other);
-    auto zones = sim.lua.drop_zones(source, sim.world);
-    REQUIRE_MESSAGE(zones, zones.error());
-    REQUIRE(zones->size() >= 2);
-    const auto& target = zones->at(1);
-    CHECK(target.id == other);
-    CHECK(target.frame == expected);
     sim.drag(source, expected, expected.x + 50, expected.y + 40);
-    CHECK(sim.frame(source) == target.landing.value_or(target.frame));
     CHECK(sim.frame(3) == right);
     CHECK(sim.frame(4) == left);
     sim.key("alt-u");
@@ -1640,12 +1566,10 @@ TEST_CASE("ssg.tile: a scroll drag swaps visible columns without pulling the vie
   }
 }
 
-TEST_CASE("ssg.tile: a BSP drag hit-tests the old cell and previews the constrained landing frame") {
+TEST_CASE("ssg.tile: a BSP drop hit-tests the old cell and respects size constraints") {
   Sim sim("bsp");
   sim.open(1);
   sim.open(2);
-  sim.find(1)->generation = 101;
-  sim.find(2)->generation = 102;
   SUBCASE("a minimum on the source moves the split") {
     sim.find(1)->min_w = 600;
   }
@@ -1658,48 +1582,24 @@ TEST_CASE("ssg.tile: a BSP drag hit-tests the old cell and previews the constrai
   }
   sim.run(sim.hook(kWindowState), WindowId{1});
   auto before = sim.frame(1), hit = sim.frame(2);
-  auto zones = sim.lua.drop_zones(1, sim.world);
-  REQUIRE_MESSAGE(zones, zones.error());
-  REQUIRE(zones->size() == 2);
-  CHECK(zones->front().generation == 101);
-  const auto& target = zones->back();
-  CHECK(target.generation == 102);
-  CHECK(target.frame == hit);
   sim.drag(1, {300, 50, before.w, before.h}, hit.x + 50, hit.y + 40);
   CHECK(sim.frame(1) != hit);
-  CHECK(sim.frame(1) == target.landing.value_or(target.frame));
+  CHECK(sim.frame(1).x > sim.frame(2).x);
+  CHECK(sim.frame(1).w == before.w);
+  CHECK(sim.frame(1).h == before.h);
 }
 
-TEST_CASE("ssg.tile: large trees keep cheap previews and skip unbounded trial swaps") {
-  Sim sim("bsp");
-  for (WindowId id = 1; id <= 128; ++id) sim.existing(id);
-  sim.focus(1);
-  sim.key("alt-1");
-  auto ordinary = sim.lua.drop_zones(1, sim.world);
-  REQUIRE(ordinary);
-  CHECK(ordinary->size() == 128);
-  sim.find(1)->min_w = 300;
-  auto constrained = sim.lua.drop_zones(1, sim.world);
-  REQUIRE(constrained);
-  CHECK(constrained->empty());
-}
-
-TEST_CASE("ssg.tile: fractional hit-test boundaries preview the actual rounded window frame") {
+TEST_CASE("ssg.tile: fractional hit-test boundaries swap into the rounded frame") {
   Sim sim("bsp");
   sim.world.screens.front().visible.w = 1001;
   sim.open(1);
   sim.open(2);
-  auto zones = sim.lua.drop_zones(1, sim.world);
-  REQUIRE(zones);
-  REQUIRE(zones->size() == 2);
-  const auto& target = zones->back();
-  CHECK(target.frame.x == 505.5);
-  REQUIRE(target.landing);
-  CHECK(target.landing->x == 506);
+  auto right = sim.frame(2);
+  REQUIRE(right.x == 506);
   auto dragged = sim.frame(1);
   dragged.x += 100;
-  sim.drag(1, dragged, target.frame.x, 80);
-  CHECK(sim.frame(1) == *target.landing);
+  sim.drag(1, dragged, 505.5, 80);
+  CHECK(sim.frame(1) == right);
 }
 
 TEST_CASE("ssg.tile: keyboard swaps use the adjacent visible scroll column and keep the viewport") {
@@ -1735,7 +1635,6 @@ TEST_CASE("ssg.tile: drags and resizes while zoomed cannot edit the underlying B
   sim.key("alt-f");
   REQUIRE(sim.frame(2) == kArea);
   auto saved = sim.world.store.at("ssg.tile");
-  CHECK(sim.lua.drop_zones(1, sim.world).value().empty());
   sim.drag(1, {450, 40, one.w, one.h}, 800, 100);
   CHECK(sim.frame(1) == one);
   CHECK(sim.world.store.at("ssg.tile") == saved);

@@ -3,6 +3,16 @@
 What changed in each release, for people who use ssg. The release workflow
 publishes a version's section as its release notes.
 
+## 0.2.1
+
+Removed the white outlines around focused windows and drag targets to
+address lag when switching apps or moving windows. SSG no longer tracks
+each mouse movement or calculates swap previews during a drag.
+
+Drag to swap still works on release in Split and Scroll. Existing
+`ssg.highlight(...)` calls and `drag_preview` settings have no effect
+and can be removed from your Lua config.
+
 ## 0.2.0
 
 SSG now has a menu bar icon. Open it to see the current display and layout,

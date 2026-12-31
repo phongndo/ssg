@@ -104,13 +104,7 @@ class Daemon {
     caps.listen_only = options_.listen_only;
     caps.event_tap = tap_ && tap_->live();
     workspace_ = platform::Workspace::start(post_);
-    windows_ = platform::Windows::start(
-        post_,
-        [this] {
-          cancel_preview();
-          update_highlight();
-        },
-        [this](ScreensChanged stable) { dispatch(stable); });
+    windows_ = platform::Windows::start(post_, [this](ScreensChanged stable) { dispatch(stable); });
 
     platform::log(Log::Level::Info,
                   std::format("ssg {} listening on {}{}", kVersion, options_.socket_path,
@@ -141,7 +135,6 @@ class Daemon {
     windows_->cancel_raise();
     tap_.reset();
     menu_.reset();
-    highlight_.reset();
     for (dispatch_source_t source : signal_sources_) {
       dispatch_source_cancel(source);
       dispatch_release(source);
@@ -190,11 +183,6 @@ class Daemon {
         retry_tap();
       });
     };
-    auto motion = [this, serial] {
-      platform::on_main([this, serial] {
-        if (serial == tap_serial_) drag_motion();
-      });
-    };
     auto post = [this, serial](Event event) {
       platform::on_main([this, serial, e = std::move(event)] {
         if (serial != tap_serial_ || !tap_ || state_.paused) return;
@@ -203,7 +191,7 @@ class Daemon {
         dispatch(e);
       });
     };
-    auto result = platform::HotkeyTap::start(options_.listen_only, std::move(post), std::move(lost), std::move(motion));
+    auto result = platform::HotkeyTap::start(options_.listen_only, std::move(post), std::move(lost));
     if (!result) {
       platform::log(Log::Level::Error, result.error());
       retry_tap();
@@ -315,7 +303,7 @@ class Daemon {
     ++menu_request_;
     auto caps = capabilities();
     const auto* status = tiles && menu_current() ? &*tiles : nullptr;
-    menu_->show(menu_state(state_, caps, status, focus_outline_, switching()));
+    menu_->show(menu_state(state_, caps, status, switching()));
   }
 
   void inspect_window() {
@@ -364,7 +352,6 @@ class Daemon {
       case Scroll: return menu_layout("scroll");
       case Undo: return menu_layout("undo");
       case Redo: return menu_layout("redo");
-      case Outline: focus_outline_ = !focus_outline_; return update_highlight();
       case Reload: return dispatch(ScriptCommand{ssg::Reload{}, platform::now()});
       case Quit: return platform::stop_loop();
       case Access: {
@@ -375,120 +362,6 @@ class Daemon {
             "This foreground daemon uses its terminal’s Accessibility access. "
             "Run “ssg service start” after quitting to set up SSG’s own grant.");
       }
-    }
-  }
-
-  void update_highlight() {
-    auto target = drop_target_;
-    if (state_.paused || !state_.caps.accessibility || (windows_->layout_epoch() & 1))
-      target.reset();
-    else if (!target && focus_outline_)
-      target = highlight_target(state_, highlight_style_);
-    if (target && !highlight_) highlight_ = std::make_unique<platform::Highlight>();
-    if (highlight_) highlight_->update(target);
-  }
-
-  void cancel_preview() {
-    ++drag_ticket_;
-    gesture_.reset();
-    preview_.reset();
-    if (tap_) (void)tap_->drag(false);
-    if (drop_target_) {
-      drop_target_.reset();
-      update_highlight();
-    }
-  }
-
-  void drag_motion(bool check_bounds = false) {
-    if (!tap_ || !gesture_ || !state_.pointer_down || state_.paused || !state_.caps.accessibility) return;
-    auto sample = tap_->drag(preview_ && !preview_->zones.empty());
-    if (!sample || sample->pressed != *gesture_) return;
-    const auto epoch = windows_->layout_epoch();
-    if ((epoch & 1) || (preview_ && epoch != preview_->epoch)) return cancel_preview();
-    if (preview_) {
-      if (preview_->zones.empty()) return;  // one projection already in flight
-      auto target = preview_->target(state_, sample->x, sample->y);
-      if (target != drop_target_) {
-        drop_target_ = target;
-        update_highlight();
-      }
-      return;
-    }
-
-    auto id = sample->window;
-    if (!id && state_.dragged.size() == 1) id = *state_.dragged.begin();
-    if (!id) {
-      // Session taps can run before WindowServer assigns the recipient.
-      // The hit and translation checks below still have to agree.
-      if (const auto* focused = focused_window(state_)) id = focused->id;
-    }
-    auto w = std::ranges::find(state_.windows, id, &Window::id);
-    if (w == state_.windows.end() || state_.framing.contains(id)) return;
-    auto home = state_.homes.find(id);
-    if (home == state_.homes.end() || (!contains_point(w->frame, state_.pointer_x, state_.pointer_y) &&
-                                       !contains_point(home->second, state_.pointer_x, state_.pointer_y)))
-      return;
-    if (!state_.dragged.contains(id)) {
-      if (!check_bounds) {
-        // Only one fallback read per gesture. Many apps wait until release
-        // to post AXMoved, so give WindowServer a frame to reflect the move.
-        platform::on_main_at(platform::now() + std::chrono::milliseconds(45), [this, ticket = drag_ticket_] {
-          if (ticket == drag_ticket_ && !preview_) drag_motion(true);
-        });
-        return;
-      }
-      auto observed = platform::drag_bounds(id, w->pid);
-      if (!observed || !translating(*observed, w->frame) || !translating(*observed, home->second)) return;
-    } else if (!translating(w->frame, home->second)) {
-      return;
-    }
-
-    auto world = snapshots_.capture([this](config::World& value) { value.read(state_); });
-    if (!world) return cancel_preview();
-    preview_.emplace();
-    preview_->source = id;
-    preview_->generation = w->generation;
-    preview_->epoch = epoch;
-    on_lua([this, id, ticket = drag_ticket_, world = std::move(world)] {
-      auto zones = lua_->drop_zones(id, *world);
-      platform::on_main([this, ticket, zones = std::move(zones)]() mutable {
-        if (ticket != drag_ticket_ || !preview_) return;
-        if (!zones || !preview_->prepare(state_.screens, std::move(*zones))) return cancel_preview();
-        drag_motion();
-      });
-    });
-  }
-
-  void update_drag(const Event& event) {
-    if (auto* pointer = std::get_if<PointerChanged>(&event)) {
-      if (gesture_) cancel_preview();
-      if (pointer->down && state_.pointer_down && !options_.listen_only &&
-          std::ranges::any_of(state_.hooks, [](const Hook& hook) { return hook.event == kWindowChanged; }))
-        gesture_ = pointer->at;
-      return;
-    }
-    if (!gesture_) return;
-    if (!state_.pointer_down || !state_.caps.accessibility || std::holds_alternative<ScreensChanged>(event) ||
-        std::holds_alternative<ConfigLoaded>(event) || std::holds_alternative<KeyDown>(event) ||
-        std::holds_alternative<AppHidden>(event) || std::holds_alternative<AppTerminated>(event) ||
-        std::holds_alternative<WindowFramed>(event) || std::holds_alternative<ScriptCommand>(event))
-      return cancel_preview();
-    if (auto* update = std::get_if<WindowUpdated>(&event)) {
-      const auto id = update->window.id;
-      if (!preview_ && state_.dragged.contains(id)) return drag_motion();
-      if (!preview_) return;
-      if (preview_->source == id) {
-        auto home = state_.homes.find(id);
-        if (home == state_.homes.end() || !translating(update->window.frame, home->second)) return cancel_preview();
-        if (drop_target_) drag_motion();
-      } else if (std::ranges::any_of(preview_->zones, [id](const auto& zone) { return zone.id == id; })) {
-        cancel_preview();
-      }
-    } else if (std::holds_alternative<WindowsListed>(event)) {
-      if (preview_)
-        cancel_preview();
-      else if (!state_.dragged.empty())
-        drag_motion();
     }
   }
 
@@ -522,8 +395,6 @@ class Daemon {
       deferred_.clear();
       if (before_pause_ && !state_.paused) needs_reconcile_ = true;
     }
-    update_drag(event);
-    if (was_paused != state_.paused || may_change_highlight(state_, event)) update_highlight();
     if (raising && !state_.focusing) windows_->cancel_raise();
     check(event);
     subscriptions_.publish(*server_, state_, event);
@@ -630,8 +501,6 @@ class Daemon {
       auto loaded = lua_->load(path, world.get());
       platform::on_main([this, result = std::move(loaded)] {
         if (result) {
-          focus_outline_ = result->highlight.has_value();
-          highlight_style_ = result->highlight.value_or(HighlightStyle{});
           dispatch(ConfigLoaded{result->bindings, result->hooks, platform::now()});
         } else {
           dispatch(ConfigFailed{result.error(), platform::now()});
@@ -797,25 +666,18 @@ class Daemon {
   std::uint64_t menu_config_ = 0;
   std::uint64_t config_serial_ = 0;
   WindowFocus menu_window_{};
-  std::uint64_t drag_ticket_ = 0;
-  std::optional<Time> gesture_;
-  std::optional<DragPreview> preview_;
-  std::optional<HighlightTarget> drop_target_;
   State state_;
   InvariantChecker invariants_;
   std::unique_ptr<ipc::Server> server_;
   std::unique_ptr<platform::HotkeyTap> tap_;
   std::unique_ptr<platform::Workspace> workspace_;
   std::unique_ptr<platform::Windows> windows_;
-  HighlightStyle highlight_style_;
-  std::unique_ptr<platform::Highlight> highlight_;
   bool broken_ = false;  // an invariant is broken and has been logged
   bool lua_overloaded_ = false;
   bool waiting_for_access_ = false;
   std::atomic<bool> stopping_{false};
   bool needs_reconcile_ = false;
   bool reconcile_retry_ = false;
-  bool focus_outline_ = false;
 };
 
 }  // namespace

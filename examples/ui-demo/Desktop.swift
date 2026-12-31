@@ -1,18 +1,5 @@
 import AppKit
 
-struct Swatch {
-  let name: String
-  let rgb: Int
-  var color: NSColor { NSColor(rgb: rgb) }
-  var hex: String { String(format: "#%06X", rgb) }
-
-  static let palette = [
-    Swatch(name: "White", rgb: 0xFFFFFF), Swatch(name: "Red", rgb: 0xFF5B44),
-    Swatch(name: "Orange", rgb: 0xFF9F0A), Swatch(name: "Yellow", rgb: 0xFFD60A),
-    Swatch(name: "Green", rgb: 0x32D673), Swatch(name: "Blue", rgb: 0x3297FF),
-  ]
-}
-
 extension Layout {
   @MainActor func drawChoice(in box: Rect, selected: Bool) {
     let picture = box.insetBy(dx: 4, dy: 4).divided(atDistance: box.height - 28, from: .minYEdge)
@@ -21,7 +8,6 @@ extension Layout {
       .draw(in: picture.rounded(8), angle: 35)
     for (i, tile) in tiles(in: picture, gap: 5, columns: 3, selected: 0) {
       tile.fill(NSColor(rgb: i == 0 ? 0x22262D : 0x343A42), radius: 4)
-      tile.outline(.white.withAlphaComponent(i == 0 ? 0.85 : 0.25), radius: 4)
       for dot in 0..<3 {
         Rect(x: tile.minX + 5 + CGFloat(dot * 4), y: tile.minY + 5, width: 2, height: 2)
           .fill(.white.withAlphaComponent(0.55), radius: 1)
@@ -56,12 +42,11 @@ private final class SampleButton: ActionButton {
   }
 
   override func mouseDragged(with event: NSEvent) {
-    guard let origin, let desk = superview as? Desktop else { return }
+    guard let origin, !dragging else { return }
     let point = event.locationInWindow
-    if !dragging && hypot(point.x - origin.x, point.y - origin.y) < 4 { return }
+    if hypot(point.x - origin.x, point.y - origin.y) < 4 { return }
     dragging = true
     isHighlighted = false
-    desk.previewSwap(from: app, at: desk.convert(point, from: nil))
   }
 
   override func mouseUp(with event: NSEvent) {
@@ -127,42 +112,17 @@ final class Desktop: Canvas {
     get { simulation.current.columns }
     set { simulation.edit { $0.columns = newValue } }
   }
-  private var swapPreview: SampleWindow? {
-    didSet {
-      guard oldValue != swapPreview else { return }
-      for case let button as SampleButton in subviews
-      where button.app == simulation.selected || button.app == oldValue || button.app == swapPreview
-      {
-        button.needsDisplay = true
-      }
-    }
-  }
-  var highlight = false
-  var swatch = Swatch.palette[0]
-  var thickness = 2.0
-  var corner = 12
-
   var lua: String {
     let style = layout == .split ? "bsp" : layout.rawValue.lowercased()
-    let width = String(format: "%g", thickness)
-    let outline =
-      highlight
-      ? "ssg.highlight { color = \"\(swatch.hex)\", width = \(width), radius = \(corner) }"
-      : "ssg.highlight(false)"
     return """
       local tile = require("ssg.tile")
       tile.setup { layout = "\(style)", gap = \(gap), columns = \(columns) }
-      \(outline)
       """
   }
 
   override func draw(_ dirtyRect: Rect) {
     NSGradient(starting: NSColor(rgb: 0x526274), ending: NSColor(rgb: 0x28323D))?
       .draw(in: bounds.rounded(11), angle: 25)
-  }
-
-  func previewSwap(from source: SampleWindow, at point: NSPoint) {
-    swapPreview = simulation.swapTarget(from: source, at: point, in: bounds)
   }
 
   func swap(_ source: SampleWindow, with target: SampleWindow) -> Bool {
@@ -175,7 +135,6 @@ final class Desktop: Canvas {
   }
 
   func cancelDrag() {
-    swapPreview = nil
     for case let button as SampleButton in subviews { button.resetDrag() }
   }
 
@@ -221,21 +180,7 @@ final class Desktop: Canvas {
       }
       tile.paint = { [weak self] box in
         guard let self else { return }
-        // The native overlay moves from the focused window to the drop
-        // target, so only one window should ever have a white outline.
-        let outlined = active && highlight && !simulation.paused && swapPreview == nil
-        // Scale into the small tile so the full range is visible, even in Split.
-        let r = outlined ? CGFloat(corner) * min(1, min(box.width, box.height) / 128) : 7
-        // Leave room for the app icon when both gap and width are at their maxima.
-        let stroke = max(0.5, thickness * min(1, (box.height - 22) / 24))
-        box.fill(NSColor(rgb: floating ? 0x454D59 : active ? 0x1A1C20 : 0x282C32), radius: r)
-        box.outline(
-          outlined ? swatch.color : .white.withAlphaComponent(0.15),
-          radius: r, width: outlined ? stroke : 0.75)
-        if swapPreview == id {
-          box.fill(.white.withAlphaComponent(0.15), radius: r)
-          box.outline(.white, radius: r, width: 2)
-        }
+        box.fill(NSColor(rgb: floating ? 0x454D59 : active ? 0x1A1C20 : 0x282C32), radius: 7)
         let behind = layout == .stack && !floating && id != front
         let width = (name as NSString).size(withAttributes: [
           .font: NSFont.systemFont(ofSize: Grid.textSize, weight: active ? .semibold : .regular)

@@ -5,9 +5,6 @@
 -- Settings > Keyboard > Keyboard Shortcuts > Mission Control > "Switch to
 -- Desktop N".
 
--- Uncomment for a white outline on the focused window.
--- ssg.highlight(true)
-
 -- Summon an app: bring it to the front with a window, or launch it. These
 -- ship with macOS; add your own by bundle id, which a terminal will tell you:
 --   osascript -e 'id of app "Slack"'
@@ -52,7 +49,6 @@ local tile = require("ssg.tile")
 tile.setup {
   layout = "stack",  -- for each Desktop until you pick another
   gap = 10,
-  -- drag_preview = false,  -- hide the white swap target while dragging
   float = { "com.apple.systempreferences" },
 }
 

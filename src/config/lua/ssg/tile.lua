@@ -47,7 +47,7 @@
 ---@field gap? number points around and between windows
 ---@field float? string[] bundle ids whose windows always float
 ---@field snap_back? boolean in stack, a dragged window goes back
----@field drag_preview? boolean show swap targets in built-in BSP and scroll, default true
+---@field drag_preview? boolean ignored since 0.2.1
 ---@field step? number how much tile.grow changes a split
 ---@field single? ssg.tile.Single size of a lone tiled window
 ---@field displays? table<string, ssg.tile.Display> overrides by display UUID
@@ -80,7 +80,6 @@ local opts = {
   gap = 10,           -- points around and between windows
   float = {},         -- bundle ids whose windows always float
   snap_back = true,   -- in stack, a dragged window goes back
-  drag_preview = true,
   step = 0.05,        -- how much tile.grow changes a split
   columns = 2,
   history = 32,
@@ -1107,8 +1106,6 @@ local function admit(ws, ids, windows)
   end
 end
 
--- Shared by drag prediction and release. Callers supply the workspace,
--- including any new members, so the preview can use a private copy.
 local function compute(ws, ids, s)
   local half_gap = opts.gap * 0.5
   local area = inset(s.visible, half_gap)
@@ -1671,11 +1668,6 @@ local function resized(w, before)
   return abs(w.frame.w - before.w) > 2 or abs(w.frame.h - before.h) > 2
 end
 
-local function valid_drag_frame(f)
-  return f and f.w >= 1 and f.h >= 1 and abs(f.x) <= 100000 and abs(f.y) <= 100000
-    and f.w <= 100000 and f.h <= 100000
-end
-
 -- The first matching zone wins. Put the source first so its group and
 -- any overlapping tiles cannot trigger a swap underneath it.
 local function drop_order(ws, frames, source, ids, area)
@@ -1693,74 +1685,6 @@ local function drop_order(ws, frames, source, ids, area)
     if id ~= source and frames[id] then order[#order + 1] = id end
   end
   return order
-end
-
--- Swapping leaves with different minimums can move several cuts. Only
--- these trees need trial arrangements. Bound the work at drag start,
--- including minimized members and inactive branches in the size check.
-local function unequal_minimums(w, ids)
-  for _, other in pairs(ids) do
-    if w.min_w ~= other.min_w or w.min_h ~= other.min_h then return true end
-  end
-  return false
-end
-
--- Called once at drag start. Pointer motion only hit-tests these numbers
--- in the daemon. No hook runs, no membership changes and no AX calls.
-function M._drop_zones(id)
-  if not known_screens or not opts.drag_preview then return nil end
-  local windows = ssg.windows()
-  local w
-  for _, win in ipairs(windows) do if win.id == id then w = win break end end
-  if not w or not managed(w) or not valid_drag_frame(w.home) or not valid_drag_frame(w.frame)
-    or resized(w, w.home) then return nil end
-  local screens = ssg.screens()
-  local key, old = drag_keys(w, screens)
-  if old and old ~= key then return nil end
-  local screen, ws = screen_for(key, screens), S.spaces[key]
-  if not screen or not ws or (w.space ~= 0 and screen.space ~= 0 and w.space ~= screen.space)
-    or not contains(screen.frame, center(w.frame)) then return nil end
-  if not ((ws.layout == "bsp" and builtin_bsp_intact() and not (custom_tree and custom_tree[ws]))
-    or (ws.layout == "scroll" and builtin_scroll_intact())) then return nil end
-  local ids, count = present(key, windows, screens)
-  if count < 2 or not ids[id] or ids[ws.zoomed] then return nil end
-  local trial = ws.layout == "bsp" and unequal_minimums(w, ids)
-  if trial and (#ws.order > 64 or count > 64) then return nil end
-
-  -- The BSP arranger may create leaves for a previously unseen window.
-  -- Use a private order and tree, including the same pending admissions.
-  local shadow = { layout = ws.layout, order = { tunpack(ws.order) }, zoomed = ws.zoomed, anchor = ws.anchor }
-  if ws.tree then
-    local tree = {}
-    pack_tree(ws.tree, tree, 1, empty_tree)
-    shadow.tree = unpack_tree(tree, 1, empty_tree)
-  end
-  local known = order_set(ws)
-  for _, win in ipairs(windows) do
-    if ids[win.id] and not known[win.id] then shadow.order[#shadow.order + 1] = win.id end
-  end
-  if trial and #shadow.order > 64 then return nil end
-  local frames, area = compute(shadow, ids, screen)
-  local source = frames[id]
-  if not source then return nil end
-  local out = {}
-  for _, target in ipairs(drop_order(shadow, frames, id, ids, area)) do
-    local r = frames[target]
-    if target == id or r.x ~= source.x or r.y ~= source.y or r.w ~= source.w or r.h ~= source.h then
-      local landing = r
-      if trial and target ~= id then
-        bsp.swap(shadow, id, target)
-        landing = compute(shadow, ids, screen)[id]
-        bsp.swap(shadow, id, target)
-      end
-      local width, height = limited_size(w, landing.w, landing.h)
-      if width < 1 or height < 1 then return nil end
-      local n = #out
-      out[n + 1], out[n + 2], out[n + 3], out[n + 4], out[n + 5] = target, r.x, r.y, r.w, r.h
-      out[n + 6], out[n + 7], out[n + 8], out[n + 9] = rounded_edges(landing.x, landing.y, width, height)
-    end
-  end
-  if #out > 9 then return out end
 end
 
 -- You let go of a window you dragged or resized.
@@ -1837,7 +1761,9 @@ end
 function M.setup(options)
   for k, v in pairs(options or {}) do opts[k] = v end
   if not layouts[opts.layout] then error("ssg.tile: no layout '" .. tostring(opts.layout) .. "'", 2) end
-  if type(opts.drag_preview) ~= "boolean" then error("ssg.tile: drag_preview must be a boolean", 2) end
+  if opts.drag_preview ~= nil and type(opts.drag_preview) ~= "boolean" then
+    error("ssg.tile: drag_preview must be a boolean", 2)
+  end
   if mtype(opts.columns) ~= "integer" or opts.columns < 1 then
     error("ssg.tile: columns must be a positive integer", 2)
   end

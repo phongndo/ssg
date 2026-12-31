@@ -6,7 +6,7 @@ target_compile_definitions(ssg_core PUBLIC SSG_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ssg_core PRIVATE ssg_options)
 
 if(SSG_TESTS)
-  target_sources(ssg_tests PRIVATE geometry_test.cpp highlight_test.cpp keys_test.cpp plan_test.cpp reduce_test.cpp text_test.cpp)
+  target_sources(ssg_tests PRIVATE geometry_test.cpp keys_test.cpp plan_test.cpp reduce_test.cpp text_test.cpp)
   target_link_libraries(ssg_tests PRIVATE ssg_core)
 endif()
 

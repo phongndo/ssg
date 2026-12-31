@@ -24,8 +24,8 @@ from other window managers.
   A slow Lua callback leaves pause and reload available after 100 ms.
   `--no-menu` and `--listen-only` omit the menu.
 - **One native binary.** The core is C++23. Objective-C++ under
-  `src/platform/` connects AppKit, NSWorkspace, window observations, setup,
-  menu and outlines. The Swift settings demo runs separately on sample data.
+  `src/platform/` connects AppKit, NSWorkspace, window observations,
+  setup and the menu. The Swift settings demo runs separately on sample data.
 - **Layers, not workspaces (planned).** Within a Space, windows will be grouped
   into layers, each a full-screen arrangement with its own layout, so Notion and
   Calendar can tile on one layer while other apps stack on another. Switching
@@ -255,16 +255,11 @@ Measured on macOS 27 (M-series, December 2026):
     sets its frame, or with no button down (the app moved itself, or a key
     did), is not, and neither is one that moves after a click, such as the
     zoom button.
-  - **Preview a swap.** After a confirmed translation, Lua projects the
-    source and candidate tiles once using the same hit order as release.
-    Pointer samples coalesce on the way to the main queue, which hit-tests
-    those rectangles and reuses the click-through outline. One bounds check
-    covers apps that defer their AX move notification until release.
-    Hit rectangles and landing frames can differ. Scroll keeps the visible
-    column positions fixed, and Split accounts for a moved divider when
-    swapping windows with different minimum sizes. Those trial layouts
-    stop at 64 workspace members. Above that limit SSG skips a constrained
-    preview. Discarding a preview never changes placement or history.
+  - **Swap on release.** The tap skips mouse motion events. Lua checks
+    the release position against the source tile first so a drop on a
+    group leaves its tabs alone. Scroll uses the visible columns when
+    overflow windows share an edge. Split reapplies size constraints
+    after a swap.
   - **At the release, at once,** the hook runs once for each window dragged
     away from home, as yabai does: no timer. An app reports a move after it
     makes it, so a quick flick can be reported after the release; a move
@@ -298,9 +293,9 @@ Measured on macOS 27 (M-series, December 2026):
   publish immediately. Changes need two matching samples, with 50 ms
   rechecks bounded to eight attempts. After that, SSG reopens inventory
   reads and retries unavailable geometry with a backoff capped at two
-  seconds. Writes stay gated until the display is stable. Any visible
-  outline hides when the transition begins. The main thread accepts the
-  final screen snapshot in the same turn as reopening the layout gate.
+  seconds. Writes stay gated until the display is stable. The main
+  thread accepts the final screen snapshot in the same turn as reopening
+  the layout gate.
   Hooks delayed during refresh see the settled snapshot, and only windows
   with the same generation receive their pending callbacks.
 
@@ -458,7 +453,7 @@ reader can reconnect for a fresh baseline. With no listeners, publishing returns
 without building a projection. Lua layout explanations run on the Lua
 queue using the same window snapshot as the native part of the report.
 The daemon resolves `explain` with `{"focused":true}` on the main queue,
-including for windows excluded from focus outlines. `pause`, `resume`
+including for ignored windows and dialogs. `pause`, `resume`
 and `toggle` return `{"paused":true}` or `{"paused":false}`. Both
 `state` and `doctor` include that flag. A paused daemon rejects
 window-changing commands with `paused` and still accepts dry runs.
@@ -470,7 +465,7 @@ window-changing commands with `paused` and still accepts dry runs.
   functions, errors, time limits, reloads) and the socket.
 - On macOS, `ssg_daemon_tests` links the production daemon against a
   simulated desktop. It exercises the main queue, Lua, menu actions, drag
-  preview, pause and resume, Space changes and shortcut recovery without
+  release, pause and resume, Space changes and shortcut recovery without
   moving any real windows or requesting Accessibility.
 - **Invariants are code.** The daemon and replay run `InvariantChecker`
   after every event. It checks app recency, unique ownership, grouping,

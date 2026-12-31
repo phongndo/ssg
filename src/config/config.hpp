@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/highlight.hpp"
 #include "core/model.hpp"
 
 namespace ssg::config {
@@ -69,7 +68,6 @@ Lifetimes lifetimes(const World& world);
 struct Config {
   std::vector<Binding> bindings;
   std::vector<Hook> hooks;
-  std::optional<HighlightStyle> highlight;
 };
 
 // The config's Lua. It owns the Lua state the config ran in, so functions the
@@ -77,7 +75,6 @@ struct Config {
 // the daemon uses it from one serial queue.
 //
 // The Lua API:
-//   ssg.highlight(true)                 outline the focused window, off by default
 //   ssg.bind(chord, method [, params])  bind a key to a command
 //   ssg.bind(chord, function)           bind a key to a Lua function
 //   ssg.on("window.created", function)  call function(window) for each window
@@ -123,13 +120,6 @@ struct TileStatus {
   std::uint32_t display = 0;
 };
 
-struct DropZone {
-  WindowId id;
-  Rect frame;  // hit-test the current tile, before the swap
-  std::uint64_t generation = 0;
-  std::optional<Rect> landing = std::nullopt;  // when the source will land elsewhere
-};
-
 class Runtime {
  public:
   Runtime();
@@ -156,9 +146,6 @@ class Runtime {
   // The optional layout projection is obtained on the same queue as hooks.
   std::expected<std::string, std::string> explain(WindowId id, const World& world);
 
-  // Compute once per confirmed drag. Test zones in order. The source zone
-  // comes first to reject drops on the dragged window and its group.
-  std::expected<std::vector<DropZone>, std::string> drop_zones(WindowId id, const World& world);
   std::expected<std::optional<TileStatus>, std::string> tile_status(const World& world);
   std::expected<std::vector<Command>, std::string> tile_action(std::string_view action, const World& world);
 

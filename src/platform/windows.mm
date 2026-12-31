@@ -905,9 +905,7 @@ void on_notification(AXObserverRef, AXUIElementRef element, CFStringRef name, vo
 
 struct Windows::Impl {
   Post post;
-  std::function<void()> transitioning;
   std::function<void(ScreensChanged)> settled;
-  bool starting = true;
   std::map<Pid, std::shared_ptr<App>> apps;
   std::shared_ptr<Epochs> epochs = std::make_shared<Epochs>();
   ScreenSamples samples;
@@ -1059,21 +1057,11 @@ struct Windows::Impl {
     resample = [NSTimer scheduledTimerWithTimeInterval:seconds repeats:NO block:again];
   }
 
-  void begin_transition() {
-    if (!epochs->gate.begin()) return;
-    if (!starting) return transitioning();
-    // start() samples screens before returning. The daemon must be able
-    // to store its Windows instance before touching it in this callback.
-    on_main([state = epochs] {
-      if (state->owner) state->owner->transitioning();
-    });
-  }
-
   // Native notifications can describe an intermediate screen or even a
   // cancelled swipe. Invalidate existing work immediately, then wait for a
   // quiet period before comparing the actual screens and visible Spaces.
   void transition() {
-    begin_transition();
+    epochs->gate.begin();
     [dock_check invalidate];
     dock_check = nil;
     samples.interrupt();
@@ -1115,7 +1103,7 @@ struct Windows::Impl {
     auto current = screens();
     auto result = samples.read(current, spaces::available());
     if (result == ScreenSamples::Result::Wait || !samples.current(current)) {
-      begin_transition();
+      epochs->gate.begin();
       if (result == ScreenSamples::Result::Keep && epochs->gate.degrade()) request_listings();
       // During degraded operation only sample screens. No per-app AX
       // retries until a stable sample or the existing periodic resync.
@@ -1150,8 +1138,7 @@ void Epochs::notify_transition() const {
   if (owner) owner->transition();
 }
 
-std::unique_ptr<Windows> Windows::start(Post post, std::function<void()> transitioning,
-                                        std::function<void(ScreensChanged)> settled) {
+std::unique_ptr<Windows> Windows::start(Post post, std::function<void(ScreensChanged)> settled) {
   // One timeout for every element ssg creates (process-global).
   static std::once_flag timeout_once;
   std::call_once(timeout_once, [] {
@@ -1161,7 +1148,6 @@ std::unique_ptr<Windows> Windows::start(Post post, std::function<void()> transit
 
   auto impl = std::make_unique<Impl>();
   impl->post = std::move(post);
-  impl->transitioning = std::move(transitioning);
   impl->settled = std::move(settled);
   // An NSOperationQueue notification can already be enqueued by the time
   // we remove its observer. Keep the token, not the raw owner, in blocks.
@@ -1213,7 +1199,6 @@ std::unique_ptr<Windows> Windows::start(Post post, std::function<void()> transit
                                                        queue:NSOperationQueue.mainQueue
                                                   usingBlock:changed];
   impl->screen_changed();
-  impl->starting = false;
   return std::unique_ptr<Windows>(new Windows(std::move(impl)));
 }
 

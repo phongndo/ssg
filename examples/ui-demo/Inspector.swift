@@ -6,7 +6,7 @@ extension Demo {
       inspector.close()
       return
     }
-    if page != .layout && page != .focus { navigate(.layout) }
+    if page != .layout { navigate(.layout) }
     present()
     guard let anchor = inspectButton else { return }
     let sample = desk.simulation

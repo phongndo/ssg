@@ -53,13 +53,24 @@ std::string reason(const WindowPolicy& policy) {
 
 }  // namespace
 
+// The inspector needs to see dialogs, ignored windows and full screen
+// windows. Always verify the focused number still belongs to the front app.
+const Window* focused_window(const State& s) {
+  if (!s.front) return nullptr;
+  auto focus = s.focused.find(*s.front);
+  if (focus == s.focused.end()) return nullptr;
+  auto app = std::ranges::find(s.apps, *s.front, &RunningApp::pid);
+  if (app == s.apps.end() || app->hidden) return nullptr;
+  auto w = std::ranges::find(s.windows, focus->second, &Window::id);
+  return w != s.windows.end() && w->id && w->pid == *s.front ? &*w : nullptr;
+}
+
 platform::MenuState menu_state(const State& state, const Capabilities& caps, const config::TileStatus* tiles,
-                               bool focus_outline, bool transitioning) {
+                               bool transitioning) {
   platform::MenuState status;
   status.foreground = !caps.owns_permissions();
   status.access = caps.accessibility;
   status.paused = state.paused;
-  status.outline = focus_outline;
   status.inspect = caps.accessibility && !transitioning && focused_window(state);
   status.editable = caps.accessibility && !state.paused && !transitioning;
   if (!caps.accessibility)

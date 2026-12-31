@@ -196,11 +196,6 @@ NSView* inspector_view(const Inspection& info) {
     item(menu, NSLocalizedString(@"Redo Layout Change", @"SSG menu and inspector"), MenuAction::Redo,
          @"arrow.uturn.forward", status.redo);
   }
-  if (status.access) {
-    NSMenuItem* outline = item(menu, NSLocalizedString(@"Focus Outline", @"SSG menu and inspector"),
-                               MenuAction::Outline, @"viewfinder", !status.paused);
-    outline.state = status.outline ? NSControlStateValueOn : NSControlStateValueOff;
-  }
   [menu addItem:NSMenuItem.separatorItem];
   item(menu, NSLocalizedString(@"Reload Configuration", @"SSG menu and inspector"), MenuAction::Reload,
        @"arrow.clockwise");
