@@ -1,4 +1,5 @@
 #import "access_view.h"
+#import "menu_icon.h"
 
 @implementation SSGAccessView {
   void (^_primary)(void);
@@ -30,7 +31,7 @@
   const BOOL help = step == SSGAccessStepHelp;
   const BOOL waiting = step == SSGAccessStepWaiting;
 
-  _icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
+  _icon = [NSImageView imageViewWithImage:SSGApplicationIcon()];
   _icon.frame = NSMakeRect(164, 27, 92, 92);
   _icon.imageScaling = NSImageScaleProportionallyUpOrDown;
   [_icon setAccessibilityElement:NO];

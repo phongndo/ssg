@@ -1,4 +1,5 @@
 #import "menu_header.h"
+#import "menu_icon.h"
 
 namespace {
 
@@ -22,7 +23,7 @@ NSMenuItem* SSGMenuHeader(NSString* name, NSString* version, NSString* desktop, 
   NSTextField* number = caption(version);
   NSTextField* status = caption(state);
   NSTextField* summary = caption(desktop);
-  NSImageView* icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
+  NSImageView* icon = [NSImageView imageViewWithImage:SSGApplicationIcon()];
   icon.imageScaling = NSImageScaleProportionallyUpOrDown;
   [icon setAccessibilityElement:NO];
   NSImageView* dot = [[NSImageView alloc] init];

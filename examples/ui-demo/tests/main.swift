@@ -153,6 +153,18 @@ func testMenuHeader() {
 func testNativeViews() {
   NSApplication.shared.setActivationPolicy(.prohibited)
   testMenuHeader()
+  // Compare rendered pixels. The system icon can have different sets of
+  // cached sizes on consecutive requests.
+  func pixels(_ image: NSImage?) -> Data? {
+    image?.cgImage(forProposedRect: nil, context: nil, hints: nil)?.dataProvider?.data as Data?
+  }
+  let app = NSRunningApplication.current
+  guard app.bundleURL?.lastPathComponent == "SSG Demo.app",
+    let artwork = pixels(app.icon)
+  else { preconditionFailure("Missing linked app bundle or icon") }
+  let header = SSGMenuHeader("SSG", "1.2.3", "", "")
+  let images = header.view?.subviews.compactMap { ($0 as? NSImageView)?.image }
+  precondition(images?.contains { pixels($0) == artwork } == true, "Wrong menu icon")
   let path =
     "~/Library/Application Support/" + String(repeating: "Long name/", count: 8) + "ssg.app"
   for step: SSGAccessStep in [.start, .waiting, .help] {
@@ -160,6 +172,7 @@ func testNativeViews() {
     let view = SSGAccessView(
       step: step, location: path, primary: { actions += 1 },
       secondary: { actions += 2 })
+    precondition(pixels(view.icon.image) == artwork, "Wrong setup icon")
     view.primaryButton.performClick(nil)
     view.secondaryButton.performClick(nil)
     precondition(actions == 3)

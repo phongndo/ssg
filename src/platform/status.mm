@@ -45,7 +45,7 @@ NSView* inspector_view(const Inspection& info) {
   identity.orientation = NSUserInterfaceLayoutOrientationVertical;
   identity.alignment = NSLayoutAttributeLeading;
   identity.spacing = 3;
-  NSImageView* icon = [NSImageView imageViewWithImage:app.icon ? app.icon : NSApp.applicationIconImage];
+  NSImageView* icon = [NSImageView imageViewWithImage:app.icon ? app.icon : SSGApplicationIcon()];
   icon.imageScaling = NSImageScaleProportionallyUpOrDown;
   [icon.widthAnchor constraintEqualToConstant:38].active = YES;
   [icon.heightAnchor constraintEqualToConstant:38].active = YES;

@@ -101,6 +101,9 @@ jobs:
           key: ccache-${{ matrix.system }}-${{ matrix.preset }}-${{ github.sha }}
           restore-keys: ccache-${{ matrix.system }}-${{ matrix.preset }}-
       - run: nix develop /nix/var/nix/profiles/devshell -c just test ${{ matrix.preset }}
+      - name: Check the native menu and Accessibility setup
+        if: matrix.system == 'macOS' && matrix.preset == 'release'
+        run: examples/ui-demo/build.sh --test
 
   fuzz:
     name: fuzz (reducer and protocol, 60 s)

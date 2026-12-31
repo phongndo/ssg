@@ -17,9 +17,9 @@
 }
 
 - (void)showStep:(SSGAccessStep)step {
-  NSBundle* bundle = NSBundle.mainBundle;
+  NSURL* bundle = NSRunningApplication.currentApplication.bundleURL;
   NSURL* url =
-      [bundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"] ? bundle.bundleURL : bundle.executableURL;
+      [bundle.pathExtension.lowercaseString isEqualToString:@"app"] ? bundle : NSBundle.mainBundle.executableURL;
   __weak SSGAccessWindow* weakWindow = self;
   self.contentView = [[SSGAccessView alloc] initWithStep:step
       location:url.path.stringByAbbreviatingWithTildeInPath

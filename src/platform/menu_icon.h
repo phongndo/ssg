@@ -4,6 +4,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// When launchd starts bin/ssg through a link, NSApp can show the bin
+// folder's icon. The running application knows the underlying .app.
+NS_INLINE NSImage* SSGApplicationIcon(void) {
+  NSImage* icon = NSRunningApplication.currentApplication.icon;
+  return icon ? icon : NSApp.applicationIconImage;
+}
+
 NS_INLINE void SSGMenuSymbol(NSMenuItem* item, NSString* name) {
   item.image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
