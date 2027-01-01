@@ -3,6 +3,16 @@
 What changed in each release, for people who use ssg. The release workflow
 publishes a version's section as its release notes.
 
+## 0.2.3
+
+Fixed a Stack bug that could leave a window at the laptop’s width on a
+larger monitor. Windows now fit the destination display’s usable area
+and gaps after a move or a change of primary display. Other windows keep
+their manual snaps.
+
+SSG now shows the correct app icon and Accessibility setup location when
+started through a symbolic link.
+
 ## 0.2.2
 
 Fixed a bug that could show a light SSG menu in Dark Mode. The menu now

@@ -1145,6 +1145,106 @@ TEST_CASE("ssg.tile: a same-Space drag reflows both displays without a synthetic
   CHECK(sim.commands == before);
 }
 
+TEST_CASE("ssg.tile: Stack fits the destination display when the main display changes") {
+  Sim sim("stack");
+  sim.world.screens = {{1, "Laptop", {0, 0, 1728, 1117}, {0, 33, 1728, 1084}, kDesktop, "laptop"}};
+  sim.load();
+  sim.open(1);
+  REQUIRE(sim.frame(1) == Rect{10, 43, 1708, 1064});
+  sim.open(2);
+  const auto before = config::lifetimes(sim.world);
+
+  // The external screen takes over the old origin. macOS clips the height
+  // of the first window, keeping the laptop width and the same Desktop.
+  sim.world.screens = {{2, "External", {0, 0, 1920, 1080}, {0, 30, 1920, 1050}, kDesktop, "external"},
+                       {1, "Laptop", {-1728, 0, 1728, 1117}, {-1728, 33, 1728, 1084}, 335, "laptop"}};
+  sim.find(1)->frame = sim.world.homes[1] = {10, 30, 1708, 1050};
+  sim.find(2)->space = 335;
+  sim.find(2)->frame = {-1718, 43, 1708, 1064};
+  SUBCASE("settled display change") {
+    sim.run(sim.hook(kScreenChanged));
+    sim.apply(sim.lua.reconcile(sim.world));
+  }
+  SUBCASE("display change while paused") {
+    sim.apply(sim.lua.reconcile(sim.world, &before));
+  }
+  CHECK(sim.frame(1) == Rect{10, 40, 1900, 1030});
+  CHECK(sim.world.homes[1] == sim.frame(1));
+  CHECK(sim.frame(2) == Rect{-1718, 43, 1708, 1064});
+  CHECK(sim.world.homes[2] == sim.frame(2));
+  auto commands = sim.commands;
+  sim.apply(sim.lua.reconcile(sim.world));
+  CHECK(sim.commands == commands);
+}
+
+TEST_CASE("ssg.tile: a Stack transfer across separate Spaces fits only the arriving windows") {
+  Sim sim("stack");
+  sim.world.screens.push_back({2, "Left", {-1400, 0, 1400, 900}, {-1400, 25, 1400, 875}, 6});
+  sim.load();
+  sim.open(1);
+  sim.open(2);
+  sim.open(3);
+  sim.find(3)->space = 6;
+  sim.find(3)->frame = {-1200, 40, 980, 750};
+  sim.run(sim.hook(kWindowState), 3);
+  sim.key("alt-h");
+  const auto snap = sim.frame(3);
+  for (WindowId id : {1, 2}) {
+    sim.find(id)->space = 6;
+    sim.find(id)->frame = {-1200, 40, 980, 750};
+  }
+  SUBCASE("one app reports both moves in a batch") {
+    sim.run(sim.hook(kWindowState), 1, std::nullopt, {17, 1, 2});
+    sim.run(sim.hook(kWindowState), 2, std::nullopt, {17, 2, 2});
+  }
+  SUBCASE("a display refresh discovers the moves") {
+    sim.apply(sim.lua.reconcile(sim.world));
+  }
+  SUBCASE("the drag release sees the same snapshot as the state hook") {
+    for (WindowId id : {1, 2}) {
+      auto state = sim.lua.call(sim.hook(kWindowState), sim.world, std::chrono::milliseconds(500), id);
+      auto release = sim.lua.call(sim.hook(kWindowChanged), sim.world, std::chrono::milliseconds(500), id);
+      sim.apply(state);
+      sim.apply(release);
+    }
+  }
+  for (WindowId id : {1, 2}) {
+    CHECK(sim.frame(id) == Rect{-1390, 35, 1380, 855});
+    CHECK(sim.world.homes[id] == sim.frame(id));
+  }
+  CHECK(sim.frame(3) == snap);
+}
+
+TEST_CASE("ssg.tile: a changed display fits old full Stack homes but leaves custom frames alone") {
+  Sim sim("stack");
+  // Already open at startup, with no layout membership.
+  sim.existing(1);
+  sim.find(1)->frame = sim.world.homes[1] = kArea;
+  sim.existing(2);
+  const auto custom = sim.frame(2);
+  sim.existing(3);
+  sim.find(3)->pid = 2;  // floating app
+  sim.find(3)->frame = sim.world.homes[3] = kArea;
+  sim.existing(4);
+  sim.find(4)->minimized = true;
+  sim.find(4)->frame = sim.world.homes[4] = kArea;
+  sim.apply(sim.lua.reconcile(sim.world));
+  REQUIRE(sim.commands == 0);
+  SUBCASE("another monitor takes over the same origin and Desktop") {
+    sim.world.screens = {{2, "New main", {0, 0, 1400, 900}, {0, 25, 1400, 875}, kDesktop},
+                         {1, "Laptop", {-1000, 0, 1000, 800}, {-1000, 30, 1000, 770}, 6}};
+  }
+  SUBCASE("the same display changes resolution") {
+    sim.world.screens = {{1, "Laptop", {0, 0, 1400, 900}, {0, 25, 1400, 875}, kDesktop}};
+  }
+  sim.run(sim.hook(kScreenChanged));
+  sim.apply(sim.lua.reconcile(sim.world));
+  CHECK(sim.frame(1) == Rect{10, 35, 1380, 855});
+  CHECK(sim.frame(2) == custom);
+  CHECK(sim.frame(3) == kArea);
+  CHECK(sim.frame(4) == kArea);
+}
+
 TEST_CASE("ssg.tile: a drag within a group never swaps with a tabmate or consumes undo") {
   Sim sim("bsp");
   sim.open(1);

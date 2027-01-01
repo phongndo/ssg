@@ -80,7 +80,7 @@ Each release file has a [build provenance attestation](https://docs.github.com/e
 which ties it to this repository's release workflow:
 
 ```sh
-gh attestation verify ssg-v0.2.2-macos-universal.tar.gz --repo phongndo/ssg
+gh attestation verify ssg-v0.2.3-macos-universal.tar.gz --repo phongndo/ssg
 ```
 
 ssg is signed, but not notarized by Apple. The installs above are not affected; if
@@ -177,7 +177,7 @@ in the `ssg.tile` module; each Desktop has its own:
 
 | Layout | |
 |---|---|
-| `stack` | each window that opens fills the screen; one you drag or resize goes back when you let go, as with yabai |
+| `stack` | each window fills its display when it opens or moves to that display. Drag or resize it on the same display and it returns to its saved position |
 | `bsp` | each window gets a tile: a new one splits a tile in two, the largest unless focus hasn't moved yet |
 | `scroll` | experimental, fixed-width columns. Windows beyond the viewport share the edge columns. `tile.scroll(1)` and `tile.scroll(-1)` step through them. |
 
@@ -224,8 +224,10 @@ keypress to avoid acting on a different window.
 ### Drag to swap
 
 In Split and Scroll, drag a tiled window by its title bar and release over
-another tile to swap them. In Stack, releasing a dragged window returns it
-to its saved position by default.
+another tile to swap them. In Stack, a drag within one display returns the
+window to its saved position by default. Move it to another display and
+Stack fits it to that display’s usable area and gaps. Other windows keep
+their manual snaps.
 
 SSG 0.2.1 removes focus and drag outlines. Existing `ssg.highlight(...)`
 calls and `drag_preview` settings still load and can be removed.

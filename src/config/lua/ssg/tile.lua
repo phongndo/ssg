@@ -8,7 +8,7 @@
 -- its own layout:
 --
 --   stack   every window fills the screen, or stays where you snapped it;
---           a window you drag goes back
+--           drag it to another display to fill that display
 --   bsp     each new window splits a tile in two, as in yabai: the focused
 --           window's, if ssg still sees the one before focused, else the largest
 --   scroll  an experimental strip of columns. Excess windows share an edge
@@ -20,8 +20,8 @@
 -- another to swap them, and drag a window's edge to resize its split.
 --
 -- Loading moves nothing: windows move when one opens or closes, when you
--- press a key, when you let go of a drag, or when the Dock releases space
--- it took from a tile. Layouts persist across `ssg reload` through store.set.
+-- press a key, when you let go of a drag, when displays change, or when the
+-- Dock releases space. Layouts persist across `ssg reload` through store.set.
 -- Restarting ssg starts afresh.
 
 ---@alias ssg.tile.Name "stack"|"bsp"|"scroll"
@@ -86,6 +86,7 @@ local opts = {
 }
 local float_apps = {}
 local known_screens -- nil until setup has registered the layout hooks
+local previous_screens -- geometry before screen.changed, until the inventory settles
 
 local STORE = "ssg.tile"
 -- Kept across reloads:
@@ -1604,17 +1605,19 @@ local function on_created(w)
   save()
 end
 
-local function reflow(keys, screens, destination, moved)
+-- Each affected Desktop carries the IDs that arrived on its display.
+-- Stack sizes those windows without disturbing its other windows' snaps.
+local function reflow(keys, screens)
   local windows
-  for key in pairs(keys) do
+  for key, moved in pairs(keys) do
     local ws = S.spaces[key]
-    if ws and (ws.layout ~= "stack" or single_options(key) or destination == key) then
+    if ws and (ws.layout ~= "stack" or single_options(key) or next(moved)) then
       windows = windows or ssg.windows()
       screens = screens or ssg.screens()
       if ws.layout == "stack" then
         local ids, count = present(key, windows, screens)
-        if destination == key or count == 1 or ws.sizing then
-          arrange(key, destination == key and moved or {}, windows, screens, ids, nil, count)
+        if next(moved) or count == 1 or ws.sizing then
+          arrange(key, moved, windows, screens, ids, nil, count)
         end
       else
         arrange(key, nil, windows, screens)
@@ -1639,9 +1642,22 @@ local function on_closed(w)
   id_leaf[wid], id_comma[wid] = nil, nil
   -- Older saved layouts can have the same window on several displays.
   for key, ws in pairs(S.spaces) do
-    if leave(ws, wid) then keys[key] = true end
+    if leave(ws, wid) then keys[key] = {} end
   end
   if last then reflow(keys, b and b.screens) end
+end
+
+local function changed_display(old, key)
+  local _, from = parse_key(old)
+  local _, to = parse_key(key)
+  return from ~= to
+end
+
+-- The state hook can join the destination before the drag release sees
+-- the new home. Never snap a window back across displays in that interval.
+local function home_on_other_display(w, key, screens)
+  local _, sid = parse_key(key)
+  return w.home and #screens > 1 and screen_id_of({ frame = w.home }, screens) ~= sid
 end
 
 -- Minimized or restored, full screen, hidden, moved or newly constrained.
@@ -1651,9 +1667,14 @@ local function on_state(w)
   local screens = b and b.screens or ssg.screens()
   local old = holder(w.id)
   local key = key_of(w, screens)
-  if managed(w) and old ~= key then join(key, w, nil, screens) end
-  keys[key] = true
-  if old then keys[old] = true end
+  keys[key] = keys[key] or {}
+  if old then keys[old] = keys[old] or {} end
+  if managed(w) then
+    if old ~= key then join(key, w, nil, screens) end
+    if (old and changed_display(old, key)) or home_on_other_display(w, key, screens) then
+      keys[key][w.id] = true
+    end
+  end
   if last then reflow(keys, screens) end
 end
 
@@ -1696,12 +1717,16 @@ local function on_changed(w)
     -- A drag across displays on the same Space produces no state hook.
     -- Treat it as a transfer, not a drop on a tile of the new display.
     join(key, w, nil, screens)
-    reflow({ [old] = true, [key] = true }, screens, key, w.id)
+    reflow({ [old] = {}, [key] = { [w.id] = true } }, screens)
     return
   end
   local ws = S.spaces[key]
   if not ws or ws.layout == "stack" then
-    if opts.snap_back and w.home then set_frame(w.id, w.home) end
+    if ws and home_on_other_display(w, key, screens) then
+      arrange(key, w.id, nil, screens)
+    elseif opts.snap_back and w.home then
+      set_frame(w.id, w.home)
+    end
     return
   end
   local windows = ssg.windows()
@@ -1792,9 +1817,9 @@ function M.setup(options)
   ssg.on("window.changed", on_changed)
   known_screens = ssg.screens()
   ssg.on("screen.changed", function()
-    local previous = known_screens
+    previous_screens = known_screens
     known_screens = ssg.screens()
-    on_screen_changed(previous, known_screens)
+    on_screen_changed(previous_screens, known_screens)
   end)
   return M
 end
@@ -1840,6 +1865,18 @@ local function prune_history(stack, alive)
   end
 end
 
+-- A window that was open at startup may have no layout membership. Its
+-- full Stack home still identifies the old display, even when another
+-- monitor takes over the same origin. Leave custom sizes and snaps alone.
+local function was_full_stack(home, previous, screen)
+  if not home then return false end
+  local old = screen_of({ frame = home }, previous)
+  local f = screen.frame
+  if not old or same_xywh(old.frame, f.x, f.y, f.w, f.h) then return false end
+  local v, gap = old.visible, opts.gap
+  return same_xywh(home, v.x + gap, v.y + gap, v.w - 2 * gap, v.h - 2 * gap)
+end
+
 -- A resume has a baseline of lifetimes. A settled Desktop switch has
 -- only the current inventory, including windows on non-visible Desktops.
 -- Neither is a user edit. Preserve existing splits, groups and manual snaps.
@@ -1847,7 +1884,8 @@ function M._reconcile(before, alive)
   if not known_screens then return end
   local screens, windows = ssg.screens(), ssg.windows()
   if #screens == 0 then return end
-  known_screens, batch = screens, nil
+  local previous = previous_screens or known_screens
+  known_screens, previous_screens, batch = screens, nil, nil
   local function stale(id)
     return not alive[id] or (before and before[id] ~= alive[id])
   end
@@ -1862,11 +1900,14 @@ function M._reconcile(before, alive)
     local s = screen_of(w, screens)
     if s and (w.space == 0 or s.space == 0 or w.space == s.space) and managed(w) then
       local key = key_for(w.space, display_id(s, screens))
-      local t = targets[key] or { ids = {}, opened = {}, count = 0, screen = s }
+      local t = targets[key] or { ids = {}, fit = {}, count = 0, screen = s }
       targets[key], by_id[w.id] = t, key
       t.ids[w.id], t.count = w, t.count + 1
       if before and before[w.id] ~= w.generation then
-        t.opened[w.id], t.last = true, w.id
+        t.fit[w.id], t.last = true, w.id
+      elseif was_full_stack(w.home, previous, s)
+        and (S.spaces[key] and S.spaces[key].layout or default_layout(key)) == "stack" then
+        t.fit[w.id] = true
       end
     end
   end
@@ -1878,17 +1919,19 @@ function M._reconcile(before, alive)
         leave(ws, id)
       elseif destination and destination ~= key then
         leave(ws, id)
-        targets[destination].transferred = true
+        local t = targets[destination]
+        t.transferred = true
+        if changed_display(key, destination) then t.fit[id] = true end
       end
     end
   end
   for key, t in pairs(targets) do
     -- Merely discovering an untouched Desktop must not enroll its windows.
-    if S.spaces[key] or t.last or t.transferred then
+    if S.spaces[key] or next(t.fit) or t.transferred then
       local ws = space(key)
       if ws.layout == "scroll" and t.last then ws.anchor = t.last end
-      if ws.layout ~= "stack" or t.last or single_options(key) then
-        arrange(key, ws.layout == "stack" and t.opened or nil, windows, screens, t.ids, t.screen, t.count)
+      if ws.layout ~= "stack" or next(t.fit) or single_options(key) then
+        arrange(key, ws.layout == "stack" and t.fit or nil, windows, screens, t.ids, t.screen, t.count)
       elseif t.transferred then
         admit(ws, t.ids, windows)
       end
