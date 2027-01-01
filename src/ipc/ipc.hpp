@@ -57,10 +57,6 @@ class Client {
   Client& operator=(Client&& other) noexcept;
   ~Client();
 
-  // Wake a pending call on shutdown. Safe from another thread while this
-  // connection remains alive and is not moved.
-  void interrupt() const noexcept;
-
   // Sends a request line and waits for the reply line.
   std::expected<std::string, std::string> call(std::string_view line,
                                                std::chrono::milliseconds timeout = std::chrono::seconds(75));

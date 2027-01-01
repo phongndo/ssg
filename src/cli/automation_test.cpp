@@ -7,7 +7,6 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
-#include <future>
 #include <memory>
 #include <vector>
 
@@ -42,13 +41,25 @@ TEST_CASE("JSON method and subscription failures are one parseable error with th
   run("subscribe", {"focus", "channel=windows"}, cli::kUsage, "invalid_params");
   run("subscribe", {"channel=bad"}, cli::kUsage, "invalid_params");
   run("window.focus", {"invalid"}, cli::kUsage, "invalid_params");
+  run("window.focus", {"42@7"}, cli::kNotRunning, "not_running");
+  run("window.focus", {"ref=42@7"}, cli::kNotRunning, "not_running");
+  run("window.focus", {"ref=42"}, cli::kUsage, "invalid_params");
+  run("window.focus", {"ref=42@7", "id=42"}, cli::kUsage, "invalid_params");
+  run("window.frame", {"ref=42@7", "generation=8"}, cli::kUsage, "invalid_params");
+  run("window.focus", {"42@0"}, cli::kUsage, "invalid_params");
+  run("window.focus", {"42@7", "generation=0"}, cli::kUsage, "invalid_params");
+  run("window.frame", {"id=21", "42@7"}, cli::kUsage, "invalid_params");
   run("explain", {"focused", "7"}, cli::kUsage, "invalid_params");
   run("pause", {"--bogus"}, cli::kUsage, "invalid_params");
   run("unknown", {}, cli::kUsage, "method_not_found");
 
   std::atomic<ipc::Server*> target = nullptr;
   auto server = ipc::Server::start(path, [&](std::uint64_t client, const proto::Request& request) {
-    if (std::holds_alternative<Pause>(request.command))
+    if (auto* w = std::get_if<WindowFocus>(&request.command); w && w->id == 42 && w->generation == 7)
+      target.load()->send(client, proto::error_line(request.id, proto::kCommandFailed, "test", "parsed_focus"));
+    else if (auto* f = std::get_if<WindowFrame>(&request.command); f && f->id == 42 && f->generation == 7)
+      target.load()->send(client, proto::error_line(request.id, proto::kCommandFailed, "test", "parsed_frame"));
+    else if (std::holds_alternative<Pause>(request.command))
       target.load()->send(client, proto::error_line(request.id, proto::kCommandFailed, "denied", "denied"));
     else
       target.load()->send(client, "bad reply");
@@ -57,6 +68,8 @@ TEST_CASE("JSON method and subscription failures are one parseable error with th
   target.store(server->get());
   run("state", {}, cli::kFailed, "transport");
   run("pause", {}, cli::kFailed, "denied");
+  run("window.focus", {"ref=42@7"}, cli::kFailed, "parsed_focus");
+  run("window.frame", {"ref=42@7", "x=-1", "y=1", "w=30", "h=60"}, cli::kFailed, "parsed_frame");
 }
 
 TEST_CASE("automation windows filter keeps exact integers and intersects all fields") {
@@ -168,202 +181,136 @@ TEST_CASE("automation waits use the initial snapshot, ordered deltas and one dea
   REQUIRE(refocused);
   CHECK((*refocused)["seq"].get<std::uint64_t>() == 1);
   CHECK((*refocused)["generation"].get<std::uint64_t>() == UINT64_MAX);
+  const auto app =
+      R"({"type":"snapshot","seq":0,"windows":[{"id":7,"generation":10,"app":"editor","frame":{"x":0,"y":1,"w":100,"h":99}}]})";
+  const auto shifted =
+      R"({"type":"delta","seq":1,"windows":{"upsert":[{"id":7,"generation":10,"app":"editor","frame":{"x":2,"y":1,"w":100,"h":99}}]}})";
+  auto moved = run(R"({"condition":"frame","id":7,"generation":10,"frame":{"x":3,"y":1,"w":100,"h":99},"tolerance":1})",
+                   app, shifted);
+  REQUIRE(moved);
+  CHECK((*moved)["seq"].as<int>() == 1);
+  CHECK((*moved)["actual"]["x"].as<int>() == 2);
+  auto stable = run(R"({"condition":"settled","id":7,"generation":10,"quiet_ms":15})", app, shifted);
+  REQUIRE(stable);
+  CHECK((*stable)["actual"]["x"].as<int>() == 2);
+  auto reused = run(R"({"condition":"settled","id":7,"generation":10,"quiet_ms":15})", app, replacement);
+  REQUIRE_FALSE(reused);
+  CHECK(reused.error().code == "stale_window");
+  auto busy =
+      run(R"({"condition":"settled","quiet_ms":100,"timeout_ms":20})", R"({"type":"snapshot","seq":0,"revision":123})");
+  REQUIRE_FALSE(busy);
+  CHECK(busy.error().code == "timeout");
+  auto same_app = run(R"({"condition":"window","app":"editor","new":true,"timeout_ms":20})", app, shifted);
+  REQUIRE_FALSE(same_app);
+  CHECK(same_app.error().code == "timeout");
+  auto new_window = run(R"({"condition":"window","app":"editor","new":true})", app,
+                        R"({"type":"delta","seq":1,"windows":{"upsert":[{"id":7,"generation":11,"app":"editor"}]}})");
+  REQUIRE(new_window);
+  CHECK((*new_window)["ref"].get_string() == "7@11");
   auto invalid = run(R"({"condition":"window","id":7,"generation":0})", old);
   REQUIRE_FALSE(invalid);
   CHECK(invalid.error().code == "invalid_params");
 }
 
-TEST_CASE("MCP negotiates a version, lists a closed set of tools and never answers notifications") {
-  cli::McpSession mcp;
-  auto request = [&](std::string_view line) {
-    auto response = mcp.handle(line);
-    CHECK_FALSE(response.contains('\n'));
-    auto result = cli::read_object(response);
-    REQUIRE_MESSAGE(result, response);
-    return *result;
-  };
-  CHECK(request("invalid").contains("error"));
-  CHECK(request(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})").contains("error"));
-  auto hello = request(
-      R"({"jsonrpc":"2.0","id":18446744073709551615,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})");
-  CHECK(hello["id"].get<std::uint64_t>() == UINT64_MAX);
-  CHECK(hello["result"]["protocolVersion"].get_string() == "2025-06-18");
-  CHECK(hello["result"]["capabilities"].contains("tools"));
-  CHECK(mcp.handle(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").empty());
-  CHECK(mcp.handle(R"({"jsonrpc":"2.0","method":"tools/call","params":{"name":"ssg_apply"}})").empty());
-  std::vector<std::string> cancelled;
-  auto notify = [&](std::string_view id) {
-    auto line =
-        std::format(R"({{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{}}}}})", id);
-    CHECK(mcp.handle(line, cli::invoke, {}, [&](std::string_view value) { cancelled.emplace_back(value); }).empty());
-  };
-  for (auto id : {"null", "false", "{}", "2", R"("2")", R"("a\u0062")"}) notify(id);
-  CHECK(cancelled == std::vector<std::string>{"2", R"("2")", R"("ab")"});
-  auto catalog = request(R"({"jsonrpc":"2.0","id":"a","method":"tools/list","params":null})");
-  CHECK(catalog["id"].get_string() == "a");
-  auto& tools = catalog["result"]["tools"].get_array();
-  REQUIRE(tools.size() == 11);
-  for (const auto& tool : tools) {
-    CHECK(tool["name"].get_string().starts_with("ssg_"));
-    CHECK_FALSE(tool["inputSchema"]["additionalProperties"].get_boolean());
+namespace {
+
+cli::AutomationResult api(const std::string& socket, std::vector<std::string> args) {
+  std::vector<char*> argv;
+  argv.reserve(args.size());
+  for (auto& arg : args) argv.push_back(arg.data());
+  return cli::api_arguments(argv, socket);
+}
+
+}  // namespace
+
+TEST_CASE("API discovery is offline and describes every operation") {
+  const auto list = api("", {"list"});
+  REQUIRE(list);
+  const auto& entries = (*list)["operations"].get_array();
+  REQUIRE(entries.size() == 17);
+  for (const auto& entry : entries) {
+    const auto& name = entry["name"].get_string();
+    CAPTURE(name);
+    auto info = api("", {"describe", name});
+    REQUIRE(info);
+    CHECK((*info)["name"].get_string() == name);
+    CHECK((*info)["readOnly"].get_boolean() == entry["readOnly"].get_boolean());
+    CHECK_FALSE((*info)["inputSchema"]["additionalProperties"].get_boolean());
   }
-  CHECK(request(R"({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"shell.run"}})").contains("error"));
-  CHECK(request(R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ssg_focus"}})").contains("error"));
-  CHECK(
-      request(
-          R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ssg_summon","arguments":{"app":"X","path":"/tmp"}}})")
-          .contains("error"));
-  CHECK(request(R"({"jsonrpc":"2.0","id":12,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})")
-            .contains("error"));
-  CHECK(request(R"({"jsonrpc":"2.0","id":13,"method":"ping"})").contains("result"));
+  auto unknown = api("", {"call", "shell.run"});
+  REQUIRE_FALSE(unknown);
+  CHECK(unknown.error().code == "method_not_found");
 }
 
-TEST_CASE("MCP checks the whole plan, defaults to preview and exposes partial failures") {
-  cli::McpSession mcp;
-  REQUIRE_FALSE(
-      mcp.handle(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})")
-          .empty());
-  REQUIRE(mcp.handle(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").empty());
-  auto run = [&](std::string_view name, std::string_view args) {
-    auto response = mcp.handle(
-        std::format(R"({{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"{}","arguments":{}}}}})", name,
-                    args),
-        [](std::string_view method, const cli::Json& params) -> cli::AutomationResult {
-          if (method == "apply" && !params["dry_run"].get_boolean()) return cli::Json{{"complete", false}};
-          return params;
-        });
-    auto result = cli::read_object(response);
-    REQUIRE_MESSAGE(result, response);
-    return *result;
+TEST_CASE("API rejects invalid arguments before attempting to connect") {
+  auto bad = [](const char* operation, const char* input) {
+    CAPTURE(operation);
+    CAPTURE(input);
+    auto result = api("", {"call", operation, input});
+    REQUIRE_FALSE(result);
+    CHECK(result.error().exit_code == cli::kUsage);
+    CHECK(result.error().rpc_code == proto::kInvalidParams);
+    CHECK(result.error().code == "invalid_params");
   };
-  CHECK(run("ssg_apply", R"({"dry_run":null,"focus":{"id":1}})").contains("error"));
-  CHECK(run("ssg_apply", R"({"dry_run":false,"frames":[{"id":1,"w":50,"h":20}]})").contains("error"));
-  CHECK(run("ssg_apply", R"({"focus":{"id":1,"generation":0}})").contains("error"));
-  CHECK(run("ssg_wait", R"({"condition":"unknown","id":1})").contains("error"));
-  CHECK(run("ssg_wait", R"({"condition":"window","id":1,"timeout_ms":60001})").contains("error"));
-  CHECK(run("ssg_wait", R"({"condition":"window","id":1,"generation":0})").contains("error"));
-  auto wait = run("ssg_wait", R"({"condition":"absent","id":7,"generation":10})");
-  REQUIRE(wait.contains("result"));
-  CHECK(wait["result"]["content"][0]["text"].get_string().contains(R"("generation":10)"));
-  CHECK(run("ssg_summon", R"({"app":"example","launch":"false"})").contains("error"));
-  CHECK(run("ssg_desktop", "null").contains("result"));
-  CHECK(run("ssg_explain", R"({"focused":true})").contains("result"));
-  CHECK(run("ssg_explain", R"({"id":3})").contains("result"));
-  CHECK(run("ssg_explain", "{}").contains("error"));
-  CHECK(run("ssg_explain", R"({"id":3,"focused":true})").contains("error"));
-  CHECK(run("ssg_explain", R"({"focused":false})").contains("error"));
-  CHECK(run("ssg_explain", R"({"id":4294967296})").contains("error"));
-  CHECK(run("ssg_pause", "{}").contains("result"));
-  CHECK(run("ssg_resume", "{}").contains("result"));
-  CHECK(run("ssg_pause", R"({"paused":false})").contains("error"));
-  CHECK(run("ssg_toggle", "{}").contains("error"));
-  auto preview = run("ssg_apply", R"({"frames":[{"id":10,"generation":99,"x":-100,"y":20,"w":800,"h":600}]})");
-  REQUIRE(preview.contains("result"));
-  CHECK_FALSE(preview["result"]["isError"].get_boolean());
-  CHECK(preview["result"]["content"][0]["text"].get_string().contains(R"("dry_run":true)"));
-  auto apply = run("ssg_apply", R"({"dry_run":false,"focus":{"id":1}})");
-  REQUIRE(apply.contains("result"));
-  CHECK(apply["result"]["isError"].get_boolean());
-  CHECK(apply["result"]["content"][0]["text"].get_string() == R"({"complete":false})");
-  auto summon = run("ssg_summon", R"({"app":"example"})");
-  REQUIRE(summon.contains("result"));
-  CHECK(summon["result"]["content"][0]["text"].get_string().contains(R"("launch":false)"));
+  for (auto input : {R"({"ref":"10"})", R"({"app":""})", R"({"title":"private"})"}) bad("space", input);
+  for (auto input :
+       {R"({"targets":["42@7"]})", R"({"screen":1,"targets":[]})", R"({"screen":1,"targets":["42"]})",
+        R"({"screen":1,"targets":["42@7"],"gap":-1})", R"({"screen":1,"targets":["42@7"],"dry_run":false})"})
+    bad("tile", input);
+  for (auto input : {R"({"ref":"1@0"})", R"({"ref":"1@2","id":1})", R"({"ref":"1@2","generation":2})",
+                     R"({"ref":"1@2","id":1,"generation":2})", R"({"generation":2})", "{}", "null"})
+    bad("window.focus", input);
+  bad("window.frame", R"({"ref":"1@2","id":1,"x":0,"y":0,"w":2,"h":2})");
+  bad("window.frame", R"({"ref":"1@2","x":-100001,"y":0,"w":2,"h":2})");
+  bad("window.frame", R"({"ref":"1@2","x":0,"y":0,"w":2,"h":0.5})");
+  for (auto input :
+       {"{}", R"({"frames":[]})", R"({"dry_run":null,"focus":{"id":1}})", R"({"focus":{"id":1,"generation":0}})",
+        R"({"dry_run":false,"frames":[{"id":1,"w":50,"h":20}]})", R"({"frames":[{"id":1,"x":0,"y":0,"w":0,"h":20}]})",
+        R"({"frames":[{"id":1,"x":0,"y":100001,"w":1,"h":20}]})"})
+    bad("apply", input);
+  bad("wait", R"({"condition":"window","ref":"1@2","id":1})");
+  bad("wait", R"({"condition":"window","id":1,"timeout_ms":60001})");
+  bad("wait", R"({"condition":"unknown","id":1})");
+  bad("wait", R"({"condition":"window","id":1,"generation":0})");
+  bad("summon", R"({"app":"","launch":true})");
+  bad("summon", R"({"app":"X","launch":"false"})");
+  bad("summon", R"({"app":"X","path":"/tmp"})");
+  bad("pause", R"({"paused":false})");
+  for (auto input : {"{}", R"({"id":3,"focused":true})", R"({"focused":false})", R"({"id":4294967296})"})
+    bad("explain", input);
 }
 
-TEST_CASE("MCP stdio keeps ping responsive and bounds outstanding calls through EOF") {
-  using namespace std::chrono;
-  auto path = (std::filesystem::temp_directory_path() / std::format("ssg-mcp-{}.sock", getpid())).string();
-  std::atomic<int> calls = 0;
-  auto server = ipc::Server::start(path, [&](std::uint64_t, const proto::Request&) {
-    ++calls;  // Leave each socket waiting until the host disconnects.
-  });
-  REQUIRE(server);
-  std::string input = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})"
-                      "\n"
-                      R"({"jsonrpc":"2.0","method":"notifications/initialized"})"
-                      "\n";
-  for (int i = 2; i <= 6; ++i) {
-    input += proto::request_line(static_cast<std::uint64_t>(i), "tools/call",
-                                 R"({"name":"ssg_wait","arguments":{"condition":"focus","id":3,"timeout_ms":60000}})") +
-             "\n";
-  }
-  input += R"({"jsonrpc":"2.0","id":7,"method":"ping"})";
-  std::unique_ptr<std::FILE, decltype(&std::fclose)> output(std::tmpfile(), std::fclose);
-  REQUIRE(output);
-  int fd[2];
-  REQUIRE(pipe(fd) == 0);
-  REQUIRE(write(fd[1], input.data(), input.size()) == static_cast<ssize_t>(input.size()));
-  close(fd[1]);
-  auto started = steady_clock::now();
-  auto status = cli::serve_mcp(fd[0], output.get(), path);
-  close(fd[0]);
-  CHECK(status == cli::kOk);
-  CHECK(steady_clock::now() - started < 3s);
-  CHECK(calls.load() == 4);
-  REQUIRE(std::fseek(output.get(), 0, SEEK_SET) == 0);
-  char line[1024];
-  REQUIRE(std::fgets(line, sizeof line, output.get()));
-  CHECK(std::string_view(line).contains("protocolVersion"));
-  REQUIRE(std::fgets(line, sizeof line, output.get()));
-  CHECK(std::string_view(line).contains("busy"));
-  REQUIRE(std::fgets(line, sizeof line, output.get()));
-  CHECK(std::string_view(line).contains(R"("id":7,"result":{})"));
-}
-
-TEST_CASE("MCP stdio cancellation makes room for a new call in the same read, even with id reuse") {
-  using namespace std::chrono;
-  auto path = (std::filesystem::temp_directory_path() / std::format("ssg-cancel-{}.sock", getpid())).string();
+TEST_CASE("API normalizes refs, defaults to preview and preserves daemon failures") {
+  const auto path = (std::filesystem::temp_directory_path() / std::format("ssg-api-{}.sock", getpid())).string();
   std::atomic<ipc::Server*> target = nullptr;
-  int pending = 0;
-  std::promise<void> waiting;
-  std::promise<void> answered;
   auto server = ipc::Server::start(path, [&](std::uint64_t client, const proto::Request& request) {
-    if (std::holds_alternative<Subscribe>(request.command)) {
-      if (++pending == 4) waiting.set_value();
-      return;  // Simulate an unresponsive daemon for all four waits.
-    }
-    if (std::holds_alternative<Doctor>(request.command)) {
-      target.load()->send(client, proto::reply_line(request.id, DoctorReport{}));
-      answered.set_value();
-    }
+    const auto& cmd = request.command;
+    auto send = [&](std::string line) { target.load()->send(client, std::move(line)); };
+    if (auto* p = std::get_if<Apply>(&cmd))
+      return send(proto::reply_line(request.id, Applied{p->revision, p->dry_run, p->dry_run}));
+    if (auto* f = std::get_if<WindowFocus>(&cmd); f && f->id == 42 && f->generation == UINT64_MAX)
+      return send(proto::error_line(request.id, proto::kCommandFailed, "changed", "stale_window"));
+    if (auto* s = std::get_if<Summon>(&cmd); s && !s->launch)
+      return send(proto::error_line(request.id, proto::kInvalidParams, "invalid app"));
+    send(proto::error_line(request.id, proto::kCommandFailed, "unexpected command"));
   });
   REQUIRE(server);
   target.store(server->get());
-  std::string input = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})"
-                      "\n"
-                      R"({"jsonrpc":"2.0","method":"notifications/initialized"})"
-                      "\n";
-  for (std::uint64_t i = 2; i <= 5; ++i)
-    input += proto::request_line(i, "tools/call",
-                                 R"({"name":"ssg_wait","arguments":{"condition":"focus","id":3,"timeout_ms":60000}})") +
-             "\n";
-  std::unique_ptr<std::FILE, decltype(&std::fclose)> output(std::tmpfile(), std::fclose);
-  REQUIRE(output);
-  int fd[2];
-  REQUIRE(pipe(fd) == 0);
-  REQUIRE(write(fd[1], input.data(), input.size()) == static_cast<ssize_t>(input.size()));
-  auto bridge = std::async(std::launch::async, [&] { return cli::serve_mcp(fd[0], output.get(), path); });
-  CHECK(waiting.get_future().wait_for(2s) == std::future_status::ready);
-  constexpr std::string_view cancel =
-      R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"done"}})"
-      "\n"
-      R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ssg_capabilities"}})"
-      "\n";
-  CHECK(write(fd[1], cancel.data(), cancel.size()) == static_cast<ssize_t>(cancel.size()));
-  CHECK(answered.get_future().wait_for(2s) == std::future_status::ready);
-  close(fd[1]);
-  CHECK(bridge.get() == cli::kOk);
-  close(fd[0]);
-  REQUIRE(std::fseek(output.get(), 0, SEEK_SET) == 0);
-  char line[2048];
-  REQUIRE(std::fgets(line, sizeof line, output.get()));
-  CHECK(std::string_view(line).contains("protocolVersion"));
-  REQUIRE(std::fgets(line, sizeof line, output.get()));
-  auto reply = cli::read_object(line);
-  REQUIRE_MESSAGE(reply, line);
-  CHECK((*reply)["id"].get<std::uint64_t>() == 2);
-  REQUIRE(reply->contains("result"));
-  CHECK_FALSE((*reply)["result"]["isError"].get_boolean());
-  CHECK((*reply)["result"]["content"][0]["text"].get_string().contains("caps"));
-  CHECK(std::fgetc(output.get()) == EOF);
+  auto preview =
+      api(path, {"call", "apply", R"({"revision":42,"frames":[{"id":1,"x":-100000,"y":0,"w":1,"h":100000}]})"});
+  REQUIRE(preview);
+  CHECK((*preview)["dry_run"].get_boolean());
+  CHECK((*preview)["revision"].as<int>() == 42);
+  CHECK_FALSE(cli::incomplete(*preview));
+  auto applied = api(path, {"call", "apply", R"({"dry_run":false,"frames":[],"focus":{"id":1}})"});
+  REQUIRE(applied);
+  CHECK_FALSE((*applied)["dry_run"].get_boolean());
+  CHECK(cli::incomplete(*applied));
+  auto stale = api(path, {"call", "window.focus", R"({"ref":"42@18446744073709551615"})"});
+  REQUIRE_FALSE(stale);
+  CHECK(stale.error().code == "stale_window");
+  auto invalid = api(path, {"call", "summon", R"({"app":"editor"})"});
+  REQUIRE_FALSE(invalid);
+  CHECK(invalid.error().exit_code == cli::kUsage);
+  CHECK(invalid.error().code == "invalid_params");
 }

@@ -60,6 +60,49 @@ std::expected<proto::ClientReply, int> call(ipc::Client& client, std::string_vie
 
 namespace {
 
+struct TaskCommand {
+  std::string_view name, arguments, help;
+};
+constexpr TaskCommand kTasks[] = {
+    {"space", "[app=BUNDLE] [screen=N] [ref=ID@GEN] [focused=true|false]",
+     "Inspect displays, usable bounds, pause state, layout revision and windows without titles.\n"
+     "Use the exact window refs and screen IDs from this snapshot with tile and verify."},
+    {"tile",
+     "screen=N TARGET... [layout=grid|master-stack] [region=full|left|right|top|bottom] [gap=N] [cols=N] [weights=3,2] "
+     "[focus=ID@GEN] [revision=N]",
+     "Print a checked plan without moving windows. A target is ID@GEN or app=BUNDLE for a unique window.\n"
+     "Repeat screen=N TARGET... for other displays. Gap is inner and outer spacing in points.\n"
+     "Weights set column proportions within size limits. Master-stack puts the first window on the left.\n"
+     "  ssg tile screen=2 42@7 43@9 weights=3,2 gap=10 screen=1 51@3 --json > desk.json"},
+    {"apply", "[--plan] [--task NAME] FILE",
+     "Commit a JSON arrangement. Use --plan to force a preview or - for stdin.\n"
+     "Use --task to track this step with a named save. Otherwise keep the result for restore.\n"
+     "  ssg apply desk.json --json > result.json"},
+    {"wait",
+     "ID@GEN [--focused] [--visible] [screen=N] [frame=X,Y,W,H] [quiet_ms=N] [timeout_ms=N]\n  ssg wait "
+     "focus|window|absent ID[@GEN] [timeout_ms=N]\n  ssg wait window app=BUNDLE [new=true]\n"
+     "  ssg wait settled [ID@GEN] [quiet_ms=N]\n  ssg wait frame ID@GEN frame=X,Y,W,H [tolerance=N]",
+     "Wait on events for up to timeout_ms (1..60000, default 2000). new=true ignores initial windows.\n"
+     "Wait by ref for all checks together and a stable frame. Settled waits for a stable frame or layout. Use quiet_ms "
+     "(default 150) < "
+     "timeout_ms."},
+    {"verify",
+     "ID@GEN [--focused] [--visible] [screen=N] [frame=X,Y,W,H] [tolerance=N] [revision=N] [--unobscured] "
+     "[min_visible=0..100] [point=X,Y]",
+     "Assert all supplied fields in one snapshot. Also accepts focused=true|false and visible=true|false.\n"
+     "Visible windows intersect a display but can be covered. Frame tolerance is per field in points.\n"
+     "Point checks frontmost window geometry in global points. Unknown coverage fails coverage checks. A mismatch "
+     "exits 1."},
+    {"save", "[NAME]",
+     "Capture eligible positions and focus. Use a unique NAME to track multiple apply --task NAME steps.\n"
+     "  ssg save --json > before.json"},
+    {"forget", "NAME", "Remove the local named save without moving windows."},
+    {"restore", "(NAME | BEFORE RESULT) [tolerance=N] [--apply]",
+     "Preview a named task or one pair of save and apply results. Use --apply to commit. Tolerance defaults to zero.\n"
+     "Use - for one input on stdin. Skips moved or replaced windows and preserves subsequent focus changes.\n"
+     "  ssg restore before.json result.json --apply"},
+};
+
 void usage(std::FILE* out) {
   std::println(out, "ssg {}: a keyboard-driven window manager for macOS\n", kVersion);
   std::println(out, "Usage:");
@@ -67,15 +110,16 @@ void usage(std::FILE* out) {
   std::println(out, "  ssg service stop|restart|status|log");
   std::println(out, "  ssg daemon [--config PATH] [--no-prompt] [--no-menu] [--listen-only] [--record FILE]");
   std::println(out, "  ssg <method> [VALUE] [key=value ...] [--json]");
+  std::println(out, "  ssg api list|describe|call         discover and call operations with JSON");
   std::println(out, "  ssg call <method> [JSON-PARAMS]");
-  std::println(out, "  ssg apply [--plan] FILE [--json]   use - to read a JSON arrangement from stdin");
+  for (const auto& task : kTasks)
+    std::println(out, "  ssg {}{}{} [--json]", task.name, task.arguments.empty() ? "" : " ", task.arguments);
   std::println(out, "  ssg subscribe [all|windows|focus|screens|apps] [--reconnect] [--json]");
   std::println(out, "  ssg windows [id=N] [pid=N] [app=BUNDLE] [space=N] [focused=true|false] [--json]");
   std::println(out, "  ssg capabilities [--json]");
   std::println(out, "  ssg pause|resume|toggle [--json]");
   std::println(out, "  ssg explain focused|ID [--json]");
-  std::println(out, "  ssg wait focus|window|absent ID [generation=N] [timeout_ms=N] [--json]");
-  std::println(out, "  ssg mcp                          serve Model Context Protocol on stdio");
+  std::println(out, "  ssg window.focus ID@GEN [--json]   focus the exact window returned by space");
   std::println(out, "  ssg bench <bundle-id> <bundle-id> [-n N] [--command 'CMD {{}}']");
   std::println(out, "  ssg replay <file> [--trace]       replay a recording, checking ssg's invariants");
   std::println(out, "  ssg check [PATH]                  load a config as the daemon would, without one running\n");
@@ -138,7 +182,18 @@ int run_method(std::string_view method, std::span<char*> args, const std::string
   }
 
   std::vector<std::string> members;
+  const bool single_window = method == "window.focus" || method == "window.frame";
+  bool has_id = false;
+  bool has_generation = false;
   auto add = [&](std::string_view key, std::string_view value) {
+    if (single_window) {
+      if ((key == "id" && has_id) || (key == "generation" && has_generation)) {
+        invalid("give one window id and generation");
+        return false;
+      }
+      has_id |= key == "id";
+      has_generation |= key == "generation";
+    }
     auto json = json_value(*info, key, value);
     if (!json) {
       invalid(std::format("{}: {}", method, json.error()));
@@ -152,6 +207,11 @@ int run_method(std::string_view method, std::span<char*> args, const std::string
       continue;
     } else if (method == "explain" && arg == "focused") {
       if (!add("focused", "true")) return kUsage;
+    } else if (single_window && (arg.starts_with("ref=") || (!arg.contains('=') && arg.contains('@')))) {
+      if (arg.starts_with("ref=")) arg.remove_prefix(4);
+      auto ref = window_ref(arg);
+      if (!ref) return invalid("expected a window reference ID@GEN from ssg space");
+      if (!add("id", std::to_string(ref->id)) || !add("generation", std::to_string(ref->generation))) return kUsage;
     } else if (auto eq = arg.find('='); eq != std::string_view::npos && !arg.starts_with('-')) {
       if (!add(arg.substr(0, eq), arg.substr(eq + 1))) return kUsage;
     } else if (!info->positional.empty() && !arg.starts_with('-')) {
@@ -176,6 +236,7 @@ int run_method(std::string_view method, std::span<char*> args, const std::string
   auto reply = call(*client, method, params, json_output);
   if (!reply) return reply.error();
   if (!reply->ok) {
+    if (reply->code == proto::kInvalidParams) return invalid(reply->message);
     return report_error(json_output, {reply->message, reply->data_code, kFailed, reply->code});
   }
   if (json_output) return write_line(json_output, reply->result) ? kOk : kFailed;
@@ -273,9 +334,17 @@ int ssg::run(int argc, char** argv) {
   }
   if (command == "call") return run_call(rest);
   if (command == "subscribe") return run_subscribe(rest, ipc::default_socket_path(), stdout);
-  if (command == "mcp") return run_mcp(rest);
-  if (command == "apply" || command == "windows" || command == "wait" || command == "capabilities")
+  for (const auto& task : kTasks) {
+    if (command != task.name) continue;
+    if (std::ranges::contains(rest, std::string_view("--help")) ||
+        std::ranges::contains(rest, std::string_view("-h"))) {
+      std::println("  ssg {}{}{} [--json]\n\n{}\n\nSee ssg api describe {} for JSON input.", task.name,
+                   task.arguments.empty() ? "" : " ", task.arguments, task.help, task.name);
+      return kOk;
+    }
     return run_automation(command, rest);
+  }
+  if (command == "api" || command == "windows" || command == "capabilities") return run_automation(command, rest);
   if (command == "bench") return run_bench(rest);
   if (command == "replay") return run_replay(rest);
   if (command == "check") return run_check(rest);

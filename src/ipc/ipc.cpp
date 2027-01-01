@@ -753,10 +753,6 @@ Client::~Client() {
   if (fd_ >= 0) close(fd_);
 }
 
-void Client::interrupt() const noexcept {
-  (void)shutdown(fd_, SHUT_RDWR);
-}
-
 std::expected<std::string, std::string> Client::call(std::string_view line, std::chrono::milliseconds timeout) {
   if (auto sent = send(line); !sent) return std::unexpected(sent.error());
   return receive(timeout);
@@ -897,7 +893,7 @@ std::expected<std::string, std::string> Client::receive(std::chrono::millisecond
   // Slow path: partial multi-chunk reply, EINTR, or setsockopt unsupported.
   while (true) {
     if (auto line = take_line()) return std::move(*line);
-    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
     if (left.count() <= 0) return std::unexpected(std::string(kTimeout));
     pollfd pfd{fd_, POLLIN, 0};
     int ready = poll(&pfd, 1, static_cast<int>(left.count()));
