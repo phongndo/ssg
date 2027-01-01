@@ -27,6 +27,7 @@
 #include "core/geometry.hpp"
 #include "core/inventory.hpp"
 #include "core/reduce.hpp"
+#include "platform/layers.hpp"
 #include "platform/mac.hpp"
 #include "platform/spaces.hpp"
 
@@ -1281,6 +1282,38 @@ void Windows::unwatch(Pid pid) {
   it->second->close(nullptr);
   impl_->apps.erase(it);
   impl_->unwatch_exit(pid);
+}
+
+std::optional<Layers> window_layers() {
+  CF<CFArrayRef> windows(CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+  if (!windows) return {};
+  Layers result;
+  for (CFIndex i = 0; i < CFArrayGetCount(windows.get()); ++i) {
+    auto entry = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(windows.get(), i));
+    if (!entry || CFGetTypeID(entry) != CFDictionaryGetTypeID()) return {};
+    auto number = [&](CFStringRef key, CFNumberType type, void* out) {
+      auto value = static_cast<CFNumberRef>(CFDictionaryGetValue(entry, key));
+      return value && CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, type, out);
+    };
+    double alpha = 1;
+    if (number(kCGWindowAlpha, kCFNumberDoubleType, &alpha) && alpha == 0) continue;
+    auto bounds = static_cast<CFDictionaryRef>(CFDictionaryGetValue(entry, kCGWindowBounds));
+    CGRect frame{};
+    std::int64_t id = 0, pid = 0, level = 0;
+    if (!bounds || CFGetTypeID(bounds) != CFDictionaryGetTypeID() ||
+        !CGRectMakeWithDictionaryRepresentation(bounds, &frame) || !number(kCGWindowNumber, kCFNumberSInt64Type, &id) ||
+        id <= 0 || id > UINT32_MAX || !number(kCGWindowOwnerPID, kCFNumberSInt64Type, &pid) || pid <= 0 ||
+        pid > INT32_MAX)
+      return {};
+    if (CGRectIsEmpty(frame)) continue;
+    number(kCGWindowLayer, kCFNumberSInt64Type, &level);
+    result.push_back({static_cast<WindowId>(id),
+                      static_cast<Pid>(pid),
+                      {frame.origin.x, frame.origin.y, frame.size.width, frame.size.height},
+                      level < kCGNormalWindowLevel});
+  }
+  return result;
 }
 
 }  // namespace ssg::platform
