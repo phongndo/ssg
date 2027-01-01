@@ -3,6 +3,32 @@
 What changed in each release, for people who use ssg. The release workflow
 publishes a version's section as its release notes.
 
+## 0.3.0
+
+SSG now gives agents and scripts a CLI for working with macOS windows
+across displays.
+
+**Breaking change.** The `ssg mcp` server has been removed. Remove its
+entry from your agent configuration and run `ssg skill install` to choose
+your agents, or `ssg skill install --all` for every supported target.
+Scripts can use `ssg api list`, `ssg api describe NAME` and
+`ssg api call NAME` to discover operations and exchange JSON.
+
+- **Inspect.** `ssg space --json` shows window references, focus and
+  display geometry without titles. When available, it also estimates
+  window coverage and free space from the macOS window stack. A window
+  belongs to the display it overlaps most, even on offset monitors.
+- **Arrange.** `ssg tile` previews weighted grids and master-stack layouts
+  across displays or within half a screen. It respects known window size
+  limits. Use `ssg apply` to commit a plan.
+- **Wait and verify.** `ssg wait` can wait for focus, visibility and
+  placement together. `ssg verify` can check that a specific point is
+  exposed before a click. Check the actual control in the app separately.
+- **Restore.** Start with `ssg save review` and tag each step with
+  `ssg apply --task review FILE`. Preview the result with
+  `ssg restore review` and add `--apply` to restore confirmed changes.
+  SSG skips windows that have since moved or been replaced.
+
 ## 0.2.3
 
 Fixed a Stack bug that could leave a window at the laptop’s width on a

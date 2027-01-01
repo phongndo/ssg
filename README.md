@@ -80,7 +80,7 @@ Each release file has a [build provenance attestation](https://docs.github.com/e
 which ties it to this repository's release workflow:
 
 ```sh
-gh attestation verify ssg-v0.2.3-macos-universal.tar.gz --repo phongndo/ssg
+gh attestation verify ssg-v0.3.0-macos-universal.tar.gz --repo phongndo/ssg
 ```
 
 ssg is signed, but not notarized by Apple. The installs above are not affected; if
