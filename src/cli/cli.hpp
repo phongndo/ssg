@@ -52,6 +52,7 @@ std::expected<DaemonOptions, int> daemon_options(std::string_view command, std::
 
 // service.cpp: ssg service start | stop | restart | status | log.
 int run_service(std::span<char*> args);
+int run_skill(std::span<char*> args);
 // The launchd job that runs `program` as the daemon with `options`, as a
 // property list, or why one cannot be written.
 std::expected<std::string, std::string> service_plist(const std::string& program, const DaemonOptions& options,

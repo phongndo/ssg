@@ -120,6 +120,8 @@ void usage(std::FILE* out) {
   std::println(out, "  ssg pause|resume|toggle [--json]");
   std::println(out, "  ssg explain focused|ID [--json]");
   std::println(out, "  ssg window.focus ID@GEN [--json]   focus the exact window returned by space");
+  std::println(out, "  ssg skill install [--auto|--all|--agent NAME]   choose which agents get the skill");
+  std::println(out, "  ssg skill status|remove|show        inspect, remove or read the agent guide");
   std::println(out, "  ssg bench <bundle-id> <bundle-id> [-n N] [--command 'CMD {{}}']");
   std::println(out, "  ssg replay <file> [--trace]       replay a recording, checking ssg's invariants");
   std::println(out, "  ssg check [PATH]                  load a config as the daemon would, without one running\n");
@@ -328,6 +330,7 @@ int ssg::run(int argc, char** argv) {
     return kOk;
   }
   if (command == "service") return run_service(rest);
+  if (command == "skill") return run_skill(rest);
   if (command == "daemon") {
     auto options = daemon_options("daemon", rest);
     return options ? run_daemon(*options) : options.error();

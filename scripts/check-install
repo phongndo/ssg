@@ -34,6 +34,7 @@ fi
 if xattr -r "$app" | grep -q com.apple.quarantine; then fail "$app is quarantined"; fi
 
 ssg check "$root/examples/init.lua"
+"$root/scripts/check-skill" "$ssg"
 
 # The service, from the first start to the last stop, with no config yet.
 trap 'cat ~/Library/Logs/ssg.log' ERR

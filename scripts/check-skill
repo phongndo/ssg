@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Exercise the installed CLI with no daemon and no real agent configuration.
+set -euo pipefail
+ssg=$1
+src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../skills/ssg" && pwd)
+legacy="$src/../../src/cli/fixtures/skill-0.2.0.txt"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/claude config" SSG_SOCKET="$tmp/missing.sock"
+mkdir -p "$HOME" "$tmp/project" "$CLAUDE_CONFIG_DIR"
+cd "$tmp/project"
+skill() { "$ssg" skill "$@"; }
+shared="$HOME/.agents/skills/ssg/SKILL.md"
+claude="$CLAUDE_CONFIG_DIR/skills/ssg/SKILL.md"
+
+skill show | cmp - "$src/guide.md"
+"$ssg" api list | jq -e '.operations | any(.name == "space" and .readOnly)'
+"$ssg" api describe tile | jq -e '.readOnly and .inputSchema.required == ["screen","targets"]'
+if echo '{"targets":[]}' | "$ssg" api call tile - >result; then exit 1; else [[ $? == 2 ]]; fi
+jq -e '.error.data.code == "invalid_params"' result
+if "$ssg" api call space >result; then exit 1; else [[ $? == 3 ]]; fi
+jq -e '.error.data.code == "not_running"' result
+printf '%s\n' '{"focus":{"id":7}}' >plan.json
+if "$ssg" api call apply @plan.json >result; then exit 1; else [[ $? == 3 ]]; fi
+if "$ssg" api call apply @missing.json >result; then exit 1; else [[ $? == 2 ]]; fi
+jq -e '.error.data.code == "invalid_params"' result
+skill status shared claude --json | jq -e '(.targets | length) == 2 and all(.targets[]; .state == "missing")'
+skill install codex claude --dry-run --json | jq -e '.dry_run and all(.targets[]; .action == "install")'
+[[ ! -e $HOME/.agents && ! -e $CLAUDE_CONFIG_DIR/skills ]]
+skill install --agent codex --agent opencode --agent pi --json | jq -e '(.targets | length) == 1 and .targets[0].state == "current"'
+cmp "$shared" "$src/SKILL.md"
+[[ ! -e $claude ]]
+# The previous spelling still works for existing scripts.
+skill setup --json | jq -e '[.targets[].action] == ["none","install"]'
+cmp "$claude" "$shared"
+skill remove --dry-run --agent claude
+cmp "$claude" "$shared"
+skill install --project --agent claude
+cmp .claude/skills/ssg/SKILL.md "$shared"
+skill remove --project --agent claude
+[[ ! -e .claude/skills/ssg && -e $claude ]]
+touch "$(dirname "$shared")/keep"
+skill remove
+skill remove
+[[ ! -e $shared && -e $(dirname "$shared")/keep && ! -e $claude ]]
+
+# Upgrades and removals recognize the unmodified skill from 0.2.0 through 0.2.3.
+cp "$legacy" "$shared"
+skill install --agent codex --dry-run --json | jq -e '.targets[0] | .state == "outdated" and .action == "upgrade"'
+cmp "$legacy" "$shared"
+skill install --agent codex --json | jq -e '.targets[0] | .state == "current" and .action == "upgrade"'
+cmp "$src/SKILL.md" "$shared"
+cp "$legacy" "$shared"
+skill remove --agent codex
+[[ ! -e $shared ]]
+
+# A shared directory is only visited once. Explicitly named links are conflicts.
+CLAUDE_CONFIG_DIR="$HOME/.agents/" skill install codex claude --dry-run --json | jq -e '.targets | length == 1'
+ln -s "$HOME/.agents" "$tmp/linked"
+CLAUDE_CONFIG_DIR="$tmp/linked/" skill status --json | jq -e 'all(.targets[]; .target != "claude")'
+if CLAUDE_CONFIG_DIR="$tmp/linked/" skill install --agent claude --json >result; then exit 1; fi
+jq -e '.targets[0].state == "conflict"' result
+[[ ! -e $shared ]]
+
+# Neither a manual edit nor a link in a checkout is ours to change.
+skill install --agent codex
+echo custom >>"$shared"
+ln -s "$HOME/.agents" .agents
+for op in install remove; do
+  if skill "$op" --agent codex --json >result; then exit 1; fi
+  jq -e '.ok == false and .targets[0].state == "conflict"' result
+  if skill "$op" --project --agent codex; then exit 1; fi
+  grep -qx custom "$shared"
+done
+if skill install --agent unknown --json >result; then exit 1; else [[ $? == 2 ]]; fi
+jq -e '.error.data.code == "invalid_params"' result
