@@ -452,19 +452,20 @@ local function center(r)
   return r.x + r.w * 0.5, r.y + r.h * 0.5
 end
 
--- The display holding a window's center, else the main one.
+-- Match CLI ownership by greatest intersection. Rescue a fully off-screen
+-- window on the main display when a layout needs a destination.
 local function screen_of(w, screens)
   screens = screens or ssg.screens()
-  local n = #screens
-  if n == 1 then return screens[1] end
-  local f = w.frame
-  local cx, cy = f.x + f.w * 0.5, f.y + f.h * 0.5
-  for i = 1, n do
-    local s = screens[i]
-    local sf = s.frame
-    if cx >= sf.x and cx < sf.x + sf.w and cy >= sf.y and cy < sf.y + sf.h then return s end
+  local f, best, owner = w.frame, 0, screens[1]
+  for i = 1, #screens do
+    local r = screens[i].frame
+    local width = math.min(r.x + r.w, f.x + f.w) - math.max(r.x, f.x)
+    local height = math.min(r.y + r.h, f.y + f.h) - math.max(r.y, f.y)
+    if width > 0 and height > 0 and width * height > best then
+      best, owner = width * height, screens[i]
+    end
   end
-  return screens[1]
+  return owner
 end
 
 -- A UUID is a durable display key only if it identifies exactly one screen.
