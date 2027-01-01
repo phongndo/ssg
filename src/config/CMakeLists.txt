@@ -1,16 +1,8 @@
 # The Lua config, and the Lua that ships inside ssg: the ssg.tile module, and
 # the config `ssg service start` writes for someone who has none.
-function(ssg_embed name file)
-  add_custom_command(
-    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${name}.cpp
-    COMMAND ${CMAKE_COMMAND} -DNAME=${name} -DIN=${file} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/${name}.cpp -P
-            ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
-    DEPENDS ${file} ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
-    COMMENT "Embedding ${file}")
-endfunction()
-ssg_embed(kPlanLua ${CMAKE_CURRENT_SOURCE_DIR}/lua/ssg/plan.lua)
-ssg_embed(kTileLua ${CMAKE_CURRENT_SOURCE_DIR}/lua/ssg/tile.lua)
-ssg_embed(kStarterConfig ${PROJECT_SOURCE_DIR}/examples/init.lua)
+ssg_embed(config kPlanLua ${CMAKE_CURRENT_SOURCE_DIR}/lua/ssg/plan.lua)
+ssg_embed(config kTileLua ${CMAKE_CURRENT_SOURCE_DIR}/lua/ssg/tile.lua)
+ssg_embed(config kStarterConfig ${PROJECT_SOURCE_DIR}/examples/init.lua)
 
 add_library(ssg_config config.cpp ${CMAKE_CURRENT_BINARY_DIR}/kPlanLua.cpp ${CMAKE_CURRENT_BINARY_DIR}/kTileLua.cpp
                        ${CMAKE_CURRENT_BINARY_DIR}/kStarterConfig.cpp)

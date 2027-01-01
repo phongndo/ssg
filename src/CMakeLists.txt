@@ -1,3 +1,12 @@
+function(ssg_embed module name file)
+  add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${name}.cpp
+    COMMAND ${CMAKE_COMMAND} -DMODULE=${module} -DNAME=${name} -DIN=${file} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/${name}.cpp -P
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/embed.cmake
+    DEPENDS ${file} ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/embed.cmake
+    COMMENT "Embedding ${file}" VERBATIM)
+endfunction()
+
 # Each folder is one module, with its code, its tests and its build rules.
 # Modules include each other from here: #include "core/model.hpp".
 add_subdirectory(core)      # state, events, effects and the pure reducer
