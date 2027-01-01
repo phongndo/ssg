@@ -312,8 +312,8 @@ std::optional<Command> try_read_command_fast(lua_State* L, std::string_view meth
       }
       if (!ok) return std::nullopt;
     }
-    if (cmd.id == 0 || cmd.w < 1 || cmd.h < 1 || std::abs(cmd.x) > 100000 || std::abs(cmd.y) > 100000 ||
-        std::abs(cmd.w) > 100000 || std::abs(cmd.h) > 100000) {
+    if (cmd.id == 0 || cmd.w < 1 || cmd.h < 1 || std::abs(cmd.x) > kMaxFramePoint || std::abs(cmd.y) > kMaxFramePoint ||
+        std::abs(cmd.w) > kMaxFramePoint || std::abs(cmd.h) > kMaxFramePoint) {
       return std::nullopt;
     }
     return Command{cmd};

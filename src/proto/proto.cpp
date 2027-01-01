@@ -161,7 +161,8 @@ std::optional<std::string> validate(const Command& command) {
   if (auto* c = std::get_if<WindowFrame>(&command)) {
     if (c->id == 0) return "window.frame needs id, a window id";
     for (double v : {c->x, c->y, c->w, c->h}) {
-      if (!std::isfinite(v) || std::abs(v) > 100000) return "window.frame values must be finite points within 100000";
+      if (!std::isfinite(v) || std::abs(v) > kMaxFramePoint)
+        return "window.frame values must be finite points within 100000";
     }
     if (c->w < 1 || c->h < 1) return "window.frame needs a width and height of at least 1";
   }

@@ -119,6 +119,7 @@ struct WindowFocus {
 // Move and resize a window. Values are rounded to whole points; the app may
 // round further (Terminal snaps to its character grid), and its frame is the
 // one ssg reports.
+inline constexpr int kMaxFramePoint = 100000;
 struct WindowFrame {
   WindowId id = 0;
   double x = 0;
@@ -151,6 +152,8 @@ struct Apply {
   std::optional<WindowFocus> focus = {};
   std::uint64_t revision = 0;
   bool dry_run = false;
+  // Layout revisions deliberately ignore focus. Guard it separately for restore.
+  std::optional<WindowFocus> expected_focus = {};
 };
 struct Subscribe {
   std::string channel = "all";
@@ -354,6 +357,9 @@ struct Applied {
   bool dry_run = false;
   bool complete = true;
   std::vector<PlanRow> changes = {};
+  // The window a focus request actually displaced, independent of when
+  // the caller captured its layout.
+  std::optional<WindowFocus> previous_focus = {};
 };
 struct PendingPlan {
   ReplyTo destination;

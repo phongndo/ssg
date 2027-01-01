@@ -81,6 +81,17 @@ std::expected<Applied, Failure> prepare_plan(const State& state, const Apply& re
     return &*w;
   };
 
+  if (request.expected_focus) {
+    if (state.focusing || state.summon) return std::unexpected(Failure{"busy", "another focus change is in progress"});
+    const auto& expected = *request.expected_focus;
+    if (!request.focus || !expected.generation)
+      return std::unexpected(Failure{"invalid_plan", "expected_focus requires a generation and focus target"});
+    auto current = resolve(expected.id, expected.generation);
+    if (!current || state.front != (*current)->pid || !state.focused.contains((*current)->pid) ||
+        state.focused.at((*current)->pid) != expected.id)
+      return std::unexpected(Failure{"stale_focus", "focus changed before restore"});
+  }
+
   FlatSet<WindowId> seen;
   seen.reserve(request.frames.size());
   for (const auto& frame : request.frames) {
@@ -90,7 +101,7 @@ std::expected<Applied, Failure> prepare_plan(const State& state, const Apply& re
     if (!seen.insert(w.id).second)
       return std::unexpected(Failure{"duplicate_window", std::format("window {} occurs twice", w.id)});
     for (auto v : {frame.x, frame.y, frame.w, frame.h})
-      if (!std::isfinite(v) || std::abs(v) > 100000)
+      if (!std::isfinite(v) || std::abs(v) > kMaxFramePoint)
         return std::unexpected(Failure{"invalid_frame", "coordinates must be finite points within 100000"});
     Rect target{std::round(frame.x), std::round(frame.y), std::round(frame.w), std::round(frame.h)};
     if (frame.w < 1 || frame.h < 1 || target.w < w.min_w || target.h < w.min_h || (w.max_w > 0 && target.w > w.max_w) ||
@@ -110,6 +121,14 @@ std::expected<Applied, Failure> prepare_plan(const State& state, const Apply& re
   if (request.focus) {
     auto window = resolve(request.focus->id, request.focus->generation);
     if (!window) return std::unexpected(window.error());
+    if (state.front && !state.focusing && !state.summon) {
+      const auto selected = state.focused.find(*state.front);
+      if (selected != state.focused.end()) {
+        const auto prior = std::ranges::find(state.windows, selected->second, &Window::id);
+        if (prior != state.windows.end() && prior->pid == *state.front && prior->generation)
+          result.previous_focus = WindowFocus{prior->id, prior->generation};
+      }
+    }
     result.changes.push_back({(*window)->id, (*window)->generation, "focus", "planned"});
   }
   return result;

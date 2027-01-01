@@ -353,3 +353,32 @@ TEST_CASE("plan_violation checks multiple concurrent plans across fast and fallb
   }
   CHECK(s.plans.size() == 10);
 }
+
+TEST_CASE("restore checks focus at dispatch even when the layout revision remains valid") {
+  auto s = desktop();
+  s.focused[1] = 40;
+  auto plan = arrangement();
+  plan.revision = layout_revision(s);
+  plan.focus = {41, s.windows[1].generation};
+  plan.expected_focus = {40, s.windows[0].generation};
+  auto accepted = prepare_plan(s, plan, {});
+  REQUIRE(accepted);
+  REQUIRE(accepted->previous_focus);
+  CHECK(accepted->previous_focus->id == 40);
+  s.focusing = PendingFocus{};
+  auto busy = prepare_plan(s, plan, {});
+  REQUIRE_FALSE(busy);
+  CHECK(busy.error().code == "busy");
+  s.focusing.reset();
+  s.summon = PendingSummon{};
+  busy = prepare_plan(s, plan, {});
+  REQUIRE_FALSE(busy);
+  CHECK(busy.error().code == "busy");
+  s.summon.reset();
+  s.focused[1] = 41;
+  CHECK(layout_revision(s) == plan.revision);
+  const auto effects = reduce_in_place(s, RequestReceived{client, plan, {}});
+  CHECK(std::get<Failure>(only_reply(effects)).code == "stale_focus");
+  CHECK(s.plans.empty());
+  CHECK(s.framing.empty());
+}
