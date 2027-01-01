@@ -443,6 +443,34 @@ No rollback is attempted. At most 64 client plans can wait concurrently.
 `sync` observes the state at its position in the reducer queue. Use the
 plan reply for completion of the corresponding platform operations.
 
+The CLI and `api call` use the same operations for inspection, layout
+planning, waits, verification and restore. `space` projects the daemon state
+without titles. Ownership follows the largest intersection, with zero for
+offscreen. On the default macOS socket the CLI samples WindowServer bounds
+in front-to-back order. Rectangle subtraction yields disjoint free regions
+and uncovered window fractions. A check requires matching ID, PID and
+frame. WindowServer and AX reads are separate observations and cannot
+guarantee a future click. `tile` uses bounded weighted splits with shared
+rounded edges and checks its global frames through a dry-run apply.
+`save` captures eligible refs and frames, focus, the layout and display
+revisions and a socket identity. `restore` intersects that snapshot with
+successful readbacks and current lifetimes. It builds an inverse using a
+fresh revision, only for frames still at the readback value. Focus has a
+separate reducer precondition because a focus change leaves the layout
+revision intact. The apply receipt records the previous focus at dispatch.
+Restore verifies it against the save and refuses to supersede pending focus
+or summon requests. Per-display revisions isolate topology changes to
+intersecting windows. A named task serializes local writers with a directory
+lock and atomically replaces its private receipt file. Each explicit step
+checks baseline or last observed geometry. Successful readbacks replace
+prior entries for the same lifetime. The first displaced focus persists
+across steps. A pending write after a crash is never inferred from geometry.
+
+A compound ready wait follows one generation and the screen list from an
+all-channel subscription. It evaluates the same placement predicates as
+verify after each delta. Lost events invalidate the quiet interval. A fresh
+snapshot on the same daemon can restart it within the original deadline.
+
 A `subscribe` request registers and snapshots in the same main-queue turn.
 For a scoped read, `snapshot_only=true` returns just that projection without
 creating a listener.
@@ -589,6 +617,7 @@ timings measures how long an app takes to move its own windows.
 
 [Checked setups](../examples/reading.lua), groups, layout history and
 discrete scrolling use ordinary window frames and focus. The
-[agent skill](../skills/ssg/SKILL.md) and the stdio MCP server use the
-same local daemon as the CLI. Continuous animated scrolling and virtual
+[agent skill](../skills/ssg/SKILL.md) teaches agents to use the CLI.
+`ssg api` exposes JSON operations backed by the same local daemon as
+the other commands. Continuous animated scrolling and virtual
 desktops remain outside these layouts.

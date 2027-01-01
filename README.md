@@ -300,6 +300,225 @@ After dispatch, macOS can adjust or refuse individual changes. Check
 A partial failure sets `complete` to false and exits 1. Successful changes
 remain in place. An adjusted frame counts as a completed change.
 
+### Agents and the CLI
+
+Run `ssg skill install` in a terminal to choose which agents get the
+[SSG skill](skills/ssg/SKILL.md). Press Enter to accept the detected
+harnesses, type `list` to see all names and paths, or enter names or row
+numbers separated by spaces. Type `all` for every destination or `q` to
+cancel. The skill asks the CLI for its [guide](skills/ssg/guide.md), so
+updating SSG updates the instructions. Installation works offline and
+leaves agent settings and startup hooks alone.
+
+```sh
+ssg skill install                     # interactive picker
+ssg skill install --auto              # detected harnesses only
+ssg skill install codex claude agy    # choose by name
+ssg skill install --all --dry-run     # preview every path
+ssg skill install --all               # include undetected harnesses
+ssg skill status --all --json
+ssg skill show
+ssg skill remove --agent codex
+```
+
+**`--all` can create directories for harnesses you don't have.** Use
+`--auto` to select harnesses with a command on `PATH` or a recognized
+configuration directory. SSG checks for these without starting any agents.
+Scripts can pass names, repeat `--agent NAME`, or use `--auto` or `--all`.
+An unattended install requires a selection. A dry run defaults to detection.
+Add `--project` to use paths under the current directory.
+
+SSG groups harnesses by [skill directory](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
+Codex, OpenCode, Pi and other readers of `~/.agents/skills/ssg` share a single
+file. Installing or removing that file affects every reader. Claude Code uses
+`~/.claude/skills/ssg` or the directory under `CLAUDE_CONFIG_DIR`. Run
+`ssg skill status --all --json` to inspect each target's `path`, `harnesses`,
+`detected` names and `state`. Installation upgrades an unchanged copy from
+0.2.0 through 0.2.3. Installation and removal preserve manual edits and
+report conflicts for selected links.
+
+Use SSG to find and position windows around a task, for example to put a
+browser preview beside an editor. Use the app's own tools for work inside
+the window. Start with `ssg space` for a table or add `--json` for scripts.
+Both omit titles, configuration and bindings. Filters combine.
+
+```sh
+ssg space --json
+ssg space app=com.apple.Safari focused=true --json
+ssg space screen=2 --json
+```
+
+The display with the greatest overlap owns a window. Screen 0 means
+offscreen. Display `frame` covers the whole screen and `visible` excludes
+reserved space. With native window data, `free_regions` gives disjoint
+unoccupied rectangles in descending area order. Windows include a front-first
+`z_index`, overlapping windows above them in `covered_by` and an estimate of
+the uncovered, on-screen fraction of their frame in `visible_percent`.
+
+Each window's `ref` combines its ID and generation. Replace these examples
+with values from your snapshot. To focus a window and verify the result,
+use `ssg window.focus 42@7` followed by `ssg wait focus 42@7`. The same
+reference works with `window.frame`, `wait window` and `wait absent`.
+`window.focus` and `window.frame` also accept `ref=42@7`.
+
+```sh
+ssg tile screen=2 revision=123 42@7 56@9 gap=10 --json > desk.json
+ssg apply --plan desk.json
+ssg apply desk.json
+```
+
+`tile` checks the arrangement with the daemon and prints an
+apply-ready plan. Only the last command moves windows. One target fills the
+display's usable bounds. Multiple targets share the width in order, with
+`gap` points around and between them (default zero). An `app=BUNDLE` target
+must match exactly one window. The optional `revision` guards the snapshot
+used to select the windows. The output always includes revision and lifetime
+guards. Add `focus=42@7` to explicitly focus a tiled window. While paused,
+inspection and previews still work.
+
+Use `weights=3,2` for a 60/40 split, or `cols=2` for a grid in row order.
+Each column can have a weight. A short last row fills its width. Repeat
+`screen=N` for another display. Each group uses that display's usable
+bounds, including negative origins. All groups are checked together.
+
+Choose `region=left|right|top|bottom` to occupy one half of a display.
+With `layout=master-stack`, the first target goes on the left and the
+remaining windows stack vertically on the right. Its default split is 3:2.
+The planner redistributes available space within known size bounds. If
+every window reaches its maximum, leftover space remains unused.
+
+### Temporary layouts
+
+A named save can span several agent processes. Use a unique name and
+associate each authorized step explicitly. Read a new revision after each
+move. Review the preview before committing the restore.
+
+```sh
+ssg save review
+ssg tile screen=2 42@7 56@9 78@3 layout=master-stack focus=42@7 --json > desk.json
+ssg apply --task review desk.json
+ssg wait 42@7 --focused --visible screen=2 quiet_ms=200 timeout_ms=5000
+ssg verify 42@7 --focused screen=2 min_visible=95
+# After the task
+ssg restore review
+ssg restore review --apply
+```
+
+The CLI keeps private, title-free receipts in `~/.ssg-tasks`. Existing names
+are never overwritten by save. A task can touch up to 256 windows. Only
+tagged apply calls contribute changes. A completed restore removes the
+record. If an agent exits during a tagged apply, SSG reports `interrupted`
+and only considers confirmed steps. Failed or timed-out moves appear
+in `skipped` as `apply_incomplete`. SSG retains the record for inspection.
+An app-adjusted restore also retains its latest actual frame for a retry.
+Use `ssg forget review` to discard that record without moving windows.
+
+In `api call`, pass `{"name":"review"}` to `save`, `restore` or `forget`,
+and add `"task":"review"` to the apply plan. Apply and restore preview by
+default through the API. Set `"dry_run":false` to commit.
+
+For a single apply you can also keep the save and receipt yourself. Use a private temporary directory for the files, or keep both values
+in memory. Replace the example references and screen IDs with your own.
+
+```sh
+ssg save --json > before.json
+ssg tile screen=2 42@7 56@9 weights=3,2 gap=10 screen=1 78@3 focus=42@7 --json > desk.json
+ssg apply desk.json --json > result.json
+ssg wait settled 42@7 quiet_ms=150
+ssg verify 42@7 --focused --visible screen=2
+# Perform the task, then preview and commit the guarded restore.
+ssg restore before.json result.json
+ssg restore before.json result.json --apply
+```
+
+Check each exit status. Keep the receipt even on a partial apply. Restore
+requires the same daemon session. It skips changes touching a reconfigured
+display or Desktop. Unrelated displays can change. It checks that the two
+files share a starting revision and only reverts successful changes whose
+actual frames still match. It restores focus only if the task explicitly
+changed it, focus matched the save when the plan began and the task window
+still has focus. A daemon without previous-focus readback skips that part.
+Skipped changes appear in
+`skipped` and return exit 1. The command never reopens closed windows or
+switches Desktops. Restore checks exact frames unless you explicitly
+allow drift per coordinate, for example with `tolerance=1`.
+
+With a ref as its first argument, `wait` watches focus, visibility, screen
+and frame together for a quiet interval. Use `"condition":"ready"` in JSON.
+A lost event restarts the interval from a fresh snapshot on the same
+daemon, with up to three retries inside the original deadline.
+
+`ssg wait window app=com.apple.Safari` returns an observed window reference.
+Add `new=true` to require a lifetime outside the initial snapshot. Use
+`ssg wait frame 42@7 frame=-900,30,800,600 tolerance=2` to wait for geometry.
+`wait settled` observes the layout revision, or a single window's frame when
+given a reference. A quiet interval is evidence of stable geometry. Check
+focus and position again immediately before acting. All waits use events
+and accept `timeout_ms` (default 2000, maximum 60000). Keep `quiet_ms`
+shorter than the timeout. Waiting for a missing frame ref returns
+`stale_window` immediately.
+
+`ssg verify 42@7 --focused --visible screen=2 frame=-900,30,800,600 tolerance=2`
+checks the supplied fields in one snapshot. Tolerance is per coordinate in
+points and defaults to zero. Visibility means a window intersects a display
+and is neither hidden nor minimized. It may still be covered. Mismatches
+return the observed row, `complete=false`, a list of fields and exit 1.
+
+Add `revision=N` to reject a changed layout. Use `--unobscured` for full
+coverage, `min_visible=95` for a percentage or `point=840,320` to check one
+global point against the frontmost window bounds. JSON uses
+`"point":{"x":840,"y":320}`. Coverage checks fail on missing or inconsistent
+native geometry and custom sockets. These are rectangle estimates.
+Transparent panels can block a check. Confirm the actual UI and the
+intended control in the app immediately before acting.
+
+### Scripting with the CLI
+
+Use `ssg api list` to discover the available operations and `ssg api describe`
+to inspect the input schema for one operation. Both work offline. Pass a
+single JSON object inline, from stdin with `-`, or from a file with `@path`.
+Results and errors go to stdout as JSON.
+
+```sh
+ssg api list | jq -r '.operations[] | select(.readOnly) | .name'
+ssg api describe tile
+ssg api call space '{"focused":true}'
+ssg api call tile '{"screen":2,"revision":123,"targets":["42@7","56@9"],"gap":10}' > desk.json
+ssg api call apply @desk.json
+```
+
+The commands above only preview the layout. **`ssg api call apply` requires
+`"dry_run":false` to commit.** Preserve the plan's revision and generations.
+Direct `ssg apply FILE` commits by default. Use `--plan` to force a preview.
+Similarly, `ssg api call summon` requires `"launch":true` to start an app,
+while direct `ssg summon` can launch one by default.
+
+The same operations are available through JSON. In `tile`, use
+`"weights":[3,2]` and `"also":[{"screen":1,"targets":["78@3"]}]` for
+additional displays. Pass the outputs of `save` and the corresponding
+`apply` to `restore` as `before` and `after`. It previews by default.
+Pass `dry_run=false` to commit. Preserve 64-bit identifiers when parsing.
+
+Pass the `ref` from `space` to `window.focus`, `window.frame` or `wait`
+in place of the numeric ID and generation. Filter `space` by the same
+`ref` to verify placement. If a window was replaced, inspect the space
+again before deciding what to do.
+
+For a full example, [space.py](examples/space.py) selects unique
+windows, checks a layout and verifies the resulting frames when given
+`--apply`. It uses only the Python standard library.
+
+```sh
+python3 examples/space.py --screen 2 com.apple.Safari com.apple.Notes
+# For an authorized temporary layout, add --apply --task review.
+# Then use ssg restore review to preview the inverse.
+```
+
+For scripts, exit 2 indicates invalid input and exit 3 means the daemon
+is unavailable. Other failures exit 1. Check `error.data.code` for request
+errors such as `stale_revision`. On an incomplete apply, the result contains
+`complete: false` and the individual changes instead of a request error.
+
 ### Automation
 
 - `ssg capabilities` reports the daemon’s capabilities. `ssg sync` returns
@@ -318,14 +537,6 @@ remain in place. An adjusted frame counts as a completed change.
   changed channels replace their previous value.
   Reconnect for a fresh snapshot after a sequence gap or a slow-reader
   disconnect. With `--reconnect` the CLI can also wait for the daemon to start.
-- For an MCP client, configure `ssg` with argument `mcp` as a stdio server.
-  The server runs up to four tools concurrently. A cancellation stops
-  waiting for the result and frees the slot. Changes already sent to the
-  daemon can still take effect. `ssg_wait` also accepts `generation`.
-  `ssg_apply` previews unless given `dry_run=false`. Use `ssg_explain` with
-  `focused=true` or one window ID. `ssg_pause` and `ssg_resume` are safe to
-  repeat. The [ssg skill](skills/ssg/SKILL.md) describes the workflow for
-  coding agents.
 
 ### Editor support
 
