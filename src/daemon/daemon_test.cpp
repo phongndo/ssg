@@ -4,11 +4,14 @@
 #include "daemon/daemon.hpp"
 
 #include <doctest/doctest.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -43,6 +46,7 @@ bool trusted = true;
 bool interrupt_next_write = false;
 WindowId raised = 0, verified = 0;
 std::string socket_path;
+bool agent_mode = false;
 
 // Pump the main thread while Lua and IPC use their production queues.
 void pump(Time deadline) {
@@ -154,7 +158,11 @@ Windows::~Windows() = default;
 std::unique_ptr<Windows> Windows::start(Post post, std::function<void(ScreensChanged)> settled) {
   fixture::settled = std::move(settled);
   fixture::events = std::move(post);
-  fixture::events(ScreensChanged{{fixture::screen}, now()});
+  if (fixture::agent_mode) {
+    Screen left{6, "Left", {-1729, 0, 1729, 1117}, {-1729, 33, 1729, 1084}, 4};
+    fixture::events(ScreensChanged{{fixture::screen, left}, now()});
+  } else
+    fixture::events(ScreensChanged{{fixture::screen}, now()});
   return std::unique_ptr<Windows>(new Windows(nullptr));
 }
 std::uint64_t Windows::layout_epoch() const {
@@ -242,6 +250,17 @@ void run_loop(const std::function<void()>&, bool has_menu) {
   REQUIRE(has_menu);
   wait_for("config and bindings", [] { return chords.size() == 1; });
   REQUIRE(writes == 0);
+  if (agent_mode) {
+    // Serve the real CLI on a disposable socket until its parent closes stdin.
+    // No macOS window APIs are linked into this test binary.
+    drain();
+    std::printf("SSG_SOCKET=%s\n", socket_path.c_str());
+    std::fflush(stdout);
+    pollfd parent{STDIN_FILENO, POLLIN, 0};
+    const auto deadline = now() + 60s;
+    while (now() < deadline && ::poll(&parent, 1, 0) == 0) pump(now() + 5ms);
+    return;
+  }
   show();
   REQUIRE((menu->desktop == "Sample display  ·  Stack  ·  2 windows" && menu->inspect && !menu->paused));
   choose(MenuAction::Inspect);
@@ -430,7 +449,12 @@ TEST_CASE("daemon menu actions, drag release, pause, listener recovery and Space
   options.socket_path = (temp.folder / "test.sock").string();
   options.config_path = (temp.folder / "init.lua").string();
   ssg::platform::fixture::socket_path = options.socket_path;
-  std::ofstream(options.config_path) << R"(
+  if (std::getenv("SSG_TEST_DESKTOP")) {
+    ssg::platform::fixture::agent_mode = true;
+    ssg::platform::fixture::windows.push_back({103, 42, "C", {-800, 60, 700, 550}});
+    std::ofstream(options.config_path) << R"(ssg.bind("alt-a", function() end))";
+  } else
+    std::ofstream(options.config_path) << R"(
     local tile = require("ssg.tile")
     ssg.highlight(true)
     tile.setup { layout = "stack", gap = 12, drag_preview = true, rules = {{ app = "com.example.Window", mode = "tile" }} }
